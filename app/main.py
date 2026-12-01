@@ -18,6 +18,9 @@ config_path = (
 with open(config_path, "r") as file:
     config = json.load(file)
 
+for peer_id, peer in config.items():
+    peer["host"] = os.environ.get(f"PEER_HOST_{peer_id}", peer["host"])
+
 broker_id = os.environ.get(
     "BROKER_ID",
     "A"
@@ -57,6 +60,11 @@ def health():
         "leader": broker.leader_id,
         "peers": peers
     }
+
+@app.get("/metrics/peer")
+def peer_metrics():
+    return broker.get_peer_metrics()
+
 
 # Client-facing Pub/Sub and activity endpoints
 @app.post("/subscribe")

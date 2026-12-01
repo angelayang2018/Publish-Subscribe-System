@@ -19,7 +19,7 @@ class Broker:
         self.broker_id = broker_id
         self.config = config
 
-        self.host = config[broker_id]["host"]
+        self.host = os.environ.get("PEER_BIND_HOST", config[broker_id]["host"])
         self.peer_port = config[broker_id]["peer_port"]
         self.priority = config[broker_id]["priority"]
 
@@ -69,6 +69,9 @@ class Broker:
 
         self.clock_lock = threading.Lock()
         self.print_lock = threading.Lock()
+        self.peer_metrics_lock = threading.Lock()
+        self.peer_metrics = {"publication_messages": 0, "publication_bytes": 0,
+                             "control_messages": 0, "control_bytes": 0}
 
         # !--Disable for performance--!
         self.pretty_logs_enabled = (
@@ -520,12 +523,21 @@ class Broker:
             ) as sock:
 
                 data = json.dumps(message) + "\n"
-                sock.sendall(data.encode())
+                payload = data.encode()
+                sock.sendall(payload)
 
+            category = "publication" if message["type"] == "PUBLICATION" else "control"
+            with self.peer_metrics_lock:
+                self.peer_metrics[f"{category}_messages"] += 1
+                self.peer_metrics[f"{category}_bytes"] += len(payload)
             return True
 
         except Exception:
             return False
+
+    def get_peer_metrics(self):
+        with self.peer_metrics_lock:
+            return dict(self.peer_metrics)
 
     # Starts the TCP listener used for broker-to-broker communication
     def start_peer_server(self):

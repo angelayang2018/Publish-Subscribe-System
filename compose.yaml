@@ -1,0 +1,34 @@
+x-broker: &broker
+  build: .
+
+x-broker-env: &broker-env
+  PEER_BIND_HOST: 0.0.0.0
+  PEER_HOST_A: broker-a
+  PEER_HOST_B: broker-b
+  PEER_HOST_C: broker-c
+  PRETTY_LOGS: "1"
+
+services:
+  broker-a:
+    <<: *broker
+    environment:
+      <<: *broker-env
+      BROKER_ID: A
+    ports:
+      - "127.0.0.1:8101:8000"
+
+  broker-b:
+    <<: *broker
+    environment:
+      <<: *broker-env
+      BROKER_ID: B
+    ports:
+      - "127.0.0.1:8102:8000"
+
+  broker-c:
+    <<: *broker
+    environment:
+      <<: *broker-env
+      BROKER_ID: C
+    ports:
+      - "127.0.0.1:8103:8000"

@@ -1,6 +1,9 @@
+import argparse
 import json
+import subprocess
+import uuid
+from pathlib import Path
 import statistics
-import sys
 import time
 import math
 import urllib.request
@@ -190,31 +193,7 @@ def run_concurrent_benchmark(
     print(" -" * 30)
 
 
-def main():
-
-    if len(sys.argv) > 1:
-        message_count = int(sys.argv[1])
-    else:
-        message_count = 100
-
-    publisher_broker = (
-        sys.argv[2].upper()
-        if len(sys.argv) > 2
-        else "A"
-    )
-
-    subscriber_broker = (
-        sys.argv[3].upper()
-        if len(sys.argv) > 3
-        else "C"
-    )
-
-    concurrency = (
-        int(sys.argv[4])
-        if len(sys.argv) > 4
-        else 1
-    )
-
+def run_benchmark(message_count, publisher_broker, subscriber_broker, concurrency):
     publisher_port = BROKER_PORTS[publisher_broker]
     subscriber_port = BROKER_PORTS[subscriber_broker]
 
@@ -398,6 +377,109 @@ def main():
         f"Maximum       : {maximum_latency:.2f} ms"
     )
     print(" -" * 30)
+
+
+def broker_url(broker, path):
+    return f"http://127.0.0.1:{BROKER_PORTS[broker]}/{path}"
+
+
+def peer_totals():
+    totals = {}
+    for broker in BROKER_PORTS:
+        for metric, value in request_json("GET", broker_url(broker, "metrics/peer")).items():
+            totals[metric] = totals.get(metric, 0) + value
+    return totals
+
+
+def wait_for_leader(brokers, leader, timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            health = {broker: request_json("GET", broker_url(broker, "health"))
+                      for broker in brokers}
+            if all(
+                status["leader"] == leader
+                and all(status["peers"][peer]["alive"] for peer in brokers if peer != broker)
+                for broker, status in health.items()
+            ):
+                return
+        except OSError:
+            pass
+        time.sleep(0.1)
+    raise RuntimeError(f"Brokers {brokers} did not agree on leader {leader} within {timeout}s")
+
+
+def verify_delivery(subscriber):
+    identity = f"recovery-{uuid.uuid4()}"
+    subscription = {"subscriber_id": identity, "topic": identity}
+    request_json("POST", broker_url(subscriber, "subscribe"), subscription)
+    try:
+        publication = request_json("POST", broker_url("A", "publish"), {
+            "topic": identity,
+            "origin": identity,
+            "message": {"event_type": "new_release", "track_name": "Probe", "artist": "Benchmark"},
+        })
+        deadline = time.monotonic() + MESSAGE_TIMEOUT
+        while time.monotonic() < deadline:
+            messages = request_json("GET", broker_url(subscriber, f"messages/{identity}"))
+            if any(message["message_id"] == publication["message_id"] for message in messages):
+                return
+            time.sleep(0.05)
+        raise RuntimeError(f"Broker {subscriber} did not deliver the recovery probe")
+    finally:
+        request_json("POST", broker_url(subscriber, "unsubscribe"), subscription)
+
+
+def run_recovery_benchmark():
+    project = Path(__file__).resolve().parent.parent
+
+    def compose(action):
+        subprocess.run(["docker", "compose", action, "broker-c"], cwd=project, check=True)
+
+    wait_for_leader("ABC", "C")
+    stopped = time.monotonic()
+    try:
+        compose("stop")
+        wait_for_leader("AB", "B")
+        verify_delivery("B")
+        print(f"Leader failover and fresh delivery: {time.monotonic() - stopped:.3f} s")
+    finally:
+        restarted = time.monotonic()
+        compose("start")
+
+    wait_for_leader("ABC", "C")
+    verify_delivery("C")
+    print(f"Broker restart, leader convergence, and fresh delivery: "
+          f"{time.monotonic() - restarted:.3f} s")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Benchmark the three-broker Pub/Sub cluster")
+    parser.add_argument("messages", type=int, nargs="?", default=100)
+    parser.add_argument("publisher", type=str.upper, choices=BROKER_PORTS, nargs="?", default="A")
+    parser.add_argument("subscriber", type=str.upper, choices=BROKER_PORTS, nargs="?", default="C")
+    parser.add_argument("concurrency", type=int, nargs="?", default=1)
+    parser.add_argument("--overhead", action="store_true", help="measure broker-to-broker traffic")
+    parser.add_argument("--recovery", action="store_true", help="stop and restart Compose broker C")
+    args = parser.parse_args()
+    if args.messages < 1 or args.concurrency < 1:
+        parser.error("messages and concurrency must be positive")
+
+    if args.recovery:
+        run_recovery_benchmark()
+        return
+
+    before = peer_totals() if args.overhead else None
+    run_benchmark(args.messages, args.publisher, args.subscriber, args.concurrency)
+    if before is not None:
+        after = peer_totals()
+        if any(after[key] < before[key] for key in before):
+            raise RuntimeError("Peer counters reset during the benchmark")
+        print("PEER COMMUNICATION OVERHEAD")
+        for category in ("publication", "control"):
+            messages = after[f"{category}_messages"] - before[f"{category}_messages"]
+            size = after[f"{category}_bytes"] - before[f"{category}_bytes"]
+            print(f"{category.capitalize()}: {messages} messages, {size} payload bytes")
 
 
 if __name__ == "__main__":

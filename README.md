@@ -23,7 +23,7 @@ and Pydantic Python packages. Linux or WSL can be used.
 Install the required Python packages using:
 
 ```bash
-python3 -m pip install fastapi uvicorn pydantic
+python3 -m pip install -r requirements.txt
 ```
 
 Make sure `servers.json` is in the project root and `main.py`, `models.py`,
@@ -37,7 +37,52 @@ The brokers use the following settings from `servers.json`:
 | B | 127.0.0.1 | 8102 | 9102 | 2 |
 | C | 127.0.0.1 | 8103 | 9103 | 3 |
 
-## Broker Startup Commands
+## Docker Compose Deployment
+
+From the repository root, start the three independent broker containers:
+
+```bash
+docker compose up --build -d
+docker compose ps
+curl http://127.0.0.1:8101/health
+curl http://127.0.0.1:8102/health
+curl http://127.0.0.1:8103/health
+```
+
+The brokers use service names on the Compose network. Only the client HTTP ports
+are published on the host, bound to loopback. Wait until all three health responses
+report C as leader before running the benchmarks. The local Python startup
+commands below also remain available.
+
+Run the benchmark from the repository root:
+
+```bash
+python3 app/benchmark.py 100 A C 1 --overhead
+python3 app/benchmark.py 500 A C 10 --overhead
+python3 app/benchmark.py --recovery
+```
+
+The sequential run measures end-to-end delivery latency. The concurrent run
+measures HTTP publish latency. Both report delivered messages per second and
+the percentage of requested publications retrieved by the subscriber.
+
+Run `--overhead` on an idle cluster. It reports the change in successful
+broker-to-broker sends and serialized payload bytes across all three brokers
+during the run, with publication and control traffic reported separately.
+TCP/IP headers, failed sends, and client HTTP traffic are excluded. These are
+snapshots, so sends still in flight when the benchmark ends can fall outside
+the measurement window.
+
+Run `--recovery` on a dedicated test cluster. It stops broker C, waits for A and B
+to agree on B as leader, and verifies a fresh publication reaches B. It then
+starts C, waits for all brokers to agree on C as leader, and verifies fresh
+delivery to C. Both elapsed times include the corresponding Compose command.
+Stopping C discards its in-memory state, including subscriptions and queued
+messages. The probe measures when new messages can be delivered again.
+
+Stop the cluster with `docker compose down`.
+
+## Local Python Startup
 
 Open three terminals in the `app` directory and start the brokers using:
 
@@ -67,8 +112,23 @@ Use Ctrl+C in each broker terminal to stop the processes.
 
 ## Testing Instructions
 
-Start all three brokers first, then use another terminal for the following commands.
-Commands are shown for Linux or WSL.
+Start all three brokers using Docker Compose or the local Python commands. Run
+the `curl` examples from the host. Both setups use the same addresses:
+`127.0.0.1:8101` for A, `127.0.0.1:8102` for B, and `127.0.0.1:8103` for C.
+
+For the steps that inspect gossip, Lamport timestamps, or election logs, set
+`PRETTY_LOGS: "1"` under `x-broker-env` in `compose.yaml` before starting the
+demo. Apply the setting and follow the logs from the repository root:
+
+```bash
+docker compose up -d
+docker compose logs -f broker-a broker-b broker-c
+```
+
+Applying an environment change recreates the containers and clears their
+in-memory subscriptions and queued messages. Press Ctrl+C in the log terminal
+to exit the log viewer. For local Python brokers, read the logs in their
+startup terminals.
 
 Run Steps 1 through 9 in order when demonstrating the full application because
 later Jam tests use activity created in earlier steps.
@@ -339,7 +399,13 @@ than the heartbeat timeout after stopping a broker before checking `/health`.
 
 ### Failure Test 1: Non-Leader Broker Failure
 
-Stop Broker B using Ctrl+C in its terminal.
+For Compose, stop Broker B from the repository root:
+
+```bash
+docker compose stop broker-b
+```
+
+For local Python brokers, press Ctrl+C in Broker B's terminal.
 
 After the timeout, check Broker A:
 
@@ -385,7 +451,20 @@ The remaining brokers should continue to propagate and deliver the publication.
 
 ### Failure Test 2: Leader Broker Failure and Bully Election
 
-Restart Broker B if needed, then stop Broker C.
+For Compose, bring Broker B back first:
+
+```bash
+docker compose start broker-b
+```
+
+Check Broker A's `/health` until B is reported alive, then stop Broker C:
+
+```bash
+docker compose stop broker-c
+```
+
+For local Python brokers, rerun B's startup command and wait for it to be
+reported alive, then press Ctrl+C in C's terminal.
 
 After the timeout, check:
 
@@ -442,7 +521,13 @@ The remaining brokers should continue accepting publications and subscriptions.
 
 ### Failure Test 3: Broker Recovery
 
-Restart Broker C:
+For Compose, bring Broker C back:
+
+```bash
+docker compose start broker-c
+```
+
+For local Python brokers, run this from the `app` directory:
 
 ```bash
 BROKER_ID=C python3 -m uvicorn main:app --host 127.0.0.1 --port 8103
@@ -471,8 +556,13 @@ previous local subscriptions or queued messages.
 
 ## Performance Benchmark
 
-For performance testing, restart the three brokers with readable broker logs and
-Uvicorn access logs disabled:
+For Compose, use the benchmark commands in [Docker Compose Deployment](#docker-compose-deployment).
+Compose disables Uvicorn access logs and defaults to `PRETTY_LOGS: "0"`. If you
+enabled detailed logs for the demo, restore that setting and apply it with
+`docker compose up -d` before benchmarking.
+
+For local Python performance tests, start the three brokers with detailed
+broker logs and Uvicorn access logs disabled:
 
 **Broker C**
 
