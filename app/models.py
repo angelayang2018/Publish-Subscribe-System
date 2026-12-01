@@ -1,32 +1,80 @@
 '''
 These will be format of the messages exchanged between 
 the publisher and the subscriber.
+
+Application events carried by the distributed Pub/Sub System.
 '''
-from typing import Any
+from typing import Literal
 from pydantic import BaseModel
 
 
+class TrackStartedEvent(BaseModel):
+    event_type: Literal["track_started"]
+    track_name: str
+    artist: str
+    album: str | None = None
+
+class NewReleaseEvent(BaseModel):
+    event_type: Literal["new_release"]
+    track_name: str
+    artist: str
+    album: str | None = None
+
+class JamInviteEvent(BaseModel):
+    event_type: Literal["jam_invite"]
+    jam_id: str
+    host: str
+
+class JamTrackAddedEvent(BaseModel):
+    event_type: Literal["jam_track_added"]
+    jam_id: str
+    track_name: str
+    artist: str
+    album: str | None = None
+    added_by: str
+
+class JamMemberJoinedEvent(BaseModel):
+    event_type: Literal["jam_member_joined"]
+    jam_id: str
+    member: str
+
+class JamMemberLeftEvent(BaseModel):
+    event_type: Literal["jam_member_left"]
+    jam_id: str
+    member: str
+
+# Supported event types share the same publication format
+SpotifyEvent = (
+    TrackStartedEvent 
+    | NewReleaseEvent
+    | JamInviteEvent
+    | JamTrackAddedEvent
+    | JamMemberJoinedEvent
+    | JamMemberLeftEvent
+)
+
+# Publication adds distributed message metadata to an application event.
 class Publication(BaseModel):
     message_id: str
     topic: str
-    message: dict[str, Any] #Any for now, until we figure out the exact information we want to send
+    message: SpotifyEvent
     origin: str
+    lamport_timestamp: int
     
 class BrokerInfo(BaseModel):
     broker_id: str
-    broker_ip: str
-    broker_port: int
+    host: str
+    http_port: int
+    peer_port: int
     priority: int
-    
-    # peer_brokers: List[str]
-    
+
+# Subscription associates one user with a Pub/Sub topic
 class Subscription(BaseModel):
     subscriber_id: str
     topic: str
-    # subscriber_ip: str
-    # subscriber_port: int
-    
+
+# The broker assigns the message Id and Lamport timestamp after this request.
 class PublishRequest(BaseModel):
     topic: str
-    message: dict[str, Any] #Any for now, until we figure out the exact information we want to send
+    message: SpotifyEvent
     origin: str
