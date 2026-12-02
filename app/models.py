@@ -60,6 +60,8 @@ class Publication(BaseModel):
     message: SpotifyEvent
     origin: str
     lamport_timestamp: int
+    origin_broker: str | None = None
+    sequence: int | None = None
     
 
 # Subscription associates one user with a Pub/Sub topic

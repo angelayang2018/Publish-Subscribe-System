@@ -1,9 +1,13 @@
 import hashlib
 import hmac
 import json
+import math
 import socket
 import threading
 import uuid
+from collections import OrderedDict
+from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 
 import time
@@ -11,6 +15,8 @@ import random
 
 import os
 
+from broker_store import BrokerStore
+from tls import PeerTLS
 from models import (
     Publication, PublishRequest, Subscription,
     TrackStartedEvent, JamMemberJoinedEvent, JamMemberLeftEvent
@@ -21,8 +27,9 @@ class Broker:
 
         self.broker_id = broker_id
         self.config = config
+        self.peer_tls = PeerTLS(config)
 
-        self.host = config[broker_id]["host"]
+        self.host = config[broker_id].get("bind_host", config[broker_id]["host"])
         self.peer_port = config[broker_id]["peer_port"]
         self.priority = config[broker_id]["priority"]
 
@@ -30,8 +37,15 @@ class Broker:
             Path(__file__).resolve().parent.parent
             / "state"
         )
-        self.state_dir.mkdir(exist_ok = True)
-        self.state_path = self.state_dir / f"broker_{broker_id}.json"
+        self.state_dir = Path(os.environ.get("PUBSUB_DATA_DIR", self.state_dir))
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.legacy_state_path = self.state_dir / f"broker_{broker_id}.json"
+        self.store = BrokerStore(self.state_dir / f"broker_{broker_id}.sqlite3")
+        self.replay_interval = max(0.25, float(os.environ.get("PUBSUB_REPLAY_INTERVAL", "2")))
+        self.replay_batch_size = 100
+        self.replayed_publications = 0
+        self.peer_bytes_sent = {}
+        self.peer_bytes_received = {}
 
         # Local Pub/Sub subscriptions and queued publications
         self.subscriptions = {}
@@ -47,7 +61,12 @@ class Broker:
         self.jam_current_track = {}
 
         # Message IDs prevent duplicate processing when gossip returns to a broker
-        self.seen_messages = set()
+        self.seen_messages = OrderedDict()
+        self.publication_ttl = max(1, int(os.environ.get("PUBLICATION_TTL", "60")))
+        self.max_seen_messages = max(1, int(os.environ.get("MAX_SEEN_MESSAGES", "50000")))
+        self.seen_cache_evictions = 0
+        self.peer_interests = {}
+        self.interest_sequence = 0
 
         self.state_version = 0
         self.dropped_messages = 0
@@ -90,7 +109,6 @@ class Broker:
         self.clock_lock = threading.Lock()
         self.print_lock = threading.Lock()
         self.state_lock = threading.RLock()
-        self.persistence_lock = threading.Lock()
 
         self.max_queue_size = max(
             1,
@@ -114,132 +132,85 @@ class Broker:
             os.environ.get("PRETTY_LOGS", "1") == "1"
         )
 
+        self.migrate_legacy_state()
         self.load_state()
+        self.persist_state()
 
-    # Loads the broker's last local snapshot after a restart
-    def load_state(self):
-        if not self.state_path.exists():
+    def migrate_legacy_state(self):
+        if self.store.load_state() is not None or not self.legacy_state_path.exists():
             return
 
-        try:
-            with self.state_path.open("r", encoding = "utf-8") as file:
-                state = json.load(file)
+        state = json.loads(self.legacy_state_path.read_text(encoding="utf-8"))
+        with self.store.connection:
+            for topic, subscribers in state.pop("subscriptions", {}).items():
+                for subscriber_id in subscribers:
+                    self.store.subscribe(topic, subscriber_id)
+            for subscriber_id, publications in state.pop("message_queues", {}).items():
+                for item in publications:
+                    self.store.enqueue(subscriber_id, Publication.model_validate(item))
+            state.pop("seen_messages", None)
+            self.store.save_state(state)
 
-            with self.state_lock:
-                self.subscriptions = {
-                    topic: set(subscribers)
-                    for topic, subscribers in state.get(
-                        "subscriptions",
-                        {}
-                    ).items()
-                }
+    def load_state(self):
+        state = self.store.load_state() or {}
+        self.subscriptions = {}
+        for topic, subscriber_id in self.store.subscriptions():
+            self.subscriptions.setdefault(topic, set()).add(subscriber_id)
+        self.message_queues = {}
+        for subscriber_id, payload in self.store.pending():
+            self.message_queues.setdefault(subscriber_id, []).append(Publication.model_validate_json(payload))
 
-                self.message_queues = {
-                    subscriber_id: [
-                        Publication(**publication)
-                        for publication in publications
-                    ]
-                    for subscriber_id, publications in state.get(
-                        "message_queues",
-                        {}
-                    ).items()
-                }
+        self.current_activity = state.get("current_activity", {})
+        self.jam_hosts = state.get("jam_hosts", {})
+        self.jam_members = {
+            jam_id: set(members) for jam_id, members in state.get("jam_members", {}).items()
+        }
+        self.jam_current_track = state.get("jam_current_track", {})
+        self.state_version = state.get("state_version", 0)
+        self.logical_clock = max(self.logical_clock, state.get("logical_clock", 0))
+        self.dropped_messages = state.get("dropped_messages", 0)
 
-                self.current_activity = state.get(
-                    "current_activity",
-                    {}
-                )
-                self.jam_hosts = state.get(
-                    "jam_hosts",
-                    {}
-                )
-                self.jam_members = {
-                    jam_id: set(members)
-                    for jam_id, members in state.get(
-                        "jam_members",
-                        {}
-                    ).items()
-                }
-                self.jam_current_track = state.get(
-                    "jam_current_track",
-                    {}
-                )
-                self.seen_messages = set(
-                    state.get("seen_messages", [])
-                )
-                self.state_version = int(
-                    state.get("state_version", 0)
-                )
-                self.logical_clock = max(
-                    self.logical_clock,
-                    int(state.get("logical_clock", 0))
-                )
-                self.dropped_messages = int(
-                    state.get("dropped_messages", 0)
-                )
+    def save_state(self):
+        self.store.save_state({
+            "current_activity": self.current_activity,
+            "jam_hosts": self.jam_hosts,
+            "jam_members": {jam_id: sorted(members) for jam_id, members in self.jam_members.items()},
+            "jam_current_track": self.jam_current_track,
+            "state_version": self.state_version,
+            "logical_clock": self.logical_clock,
+            "dropped_messages": self.dropped_messages,
+        })
 
-            self.pretty_log(
-                "STATE RESTORED",
-                {
-                    "File": self.state_path.name,
-                    "State Version": self.state_version
-                }
-            )
-
-        except Exception as error:
-            self.pretty_log(
-                "STATE RESTORE FAILED",
-                {"Error": str(error)}
-            )
-
-    # Writes local broker state atomically so a restart can recover it
     def persist_state(self):
-        with self.persistence_lock:
-            with self.state_lock:
-                state = {
-                    "subscriptions": {
-                        topic: sorted(list(subscribers))
-                        for topic, subscribers in self.subscriptions.items()
-                    },
-                    "message_queues": {
-                        subscriber_id: [
-                            publication.model_dump(mode = "json")
-                            for publication in publications
-                        ]
-                        for subscriber_id, publications in self.message_queues.items()
-                    },
-                    "current_activity": self.current_activity,
-                    "jam_hosts": self.jam_hosts,
-                    "jam_members": {
-                        jam_id: sorted(list(members))
-                        for jam_id, members in self.jam_members.items()
-                    },
-                    "jam_current_track": self.jam_current_track,
-                    "seen_messages": sorted(list(self.seen_messages)),
-                    "state_version": self.state_version,
-                    "logical_clock": self.logical_clock,
-                    "dropped_messages": self.dropped_messages
-                }
+        with self.state_transaction():
+            self.save_state()
 
-            temporary_path = self.state_path.with_suffix(".tmp")
-
+    @contextmanager
+    def state_transaction(self):
+        with self.state_lock:
             try:
-                with temporary_path.open("w", encoding = "utf-8") as file:
-                    json.dump(
-                        state,
-                        file,
-                        indent = 2
-                    )
+                with self.store.connection:
+                    yield
+            except Exception:
+                self.load_state()
+                raise
 
-                os.replace(temporary_path, self.state_path)
+    def accept_publication(self, publication, replay=False):
+        if publication.origin_broker not in self.config or not (
+            publication.sequence is not None and 0 < publication.sequence < 2**63
+        ):
+            return False
 
-            except Exception as error:
-                self.pretty_log(
-                    "STATE SAVE FAILED",
-                    {"Error": str(error)}
-                )
+        if not self.store.append(publication):
+            return False
 
-    # Starts periodic broker state snapshots in a background thread
+        self.process_application_event(publication)
+        self.deliver_local(publication)
+        if replay:
+            self.replayed_publications += 1
+        return True
+
+    # Prunes expired duplicate-cache entries even on idle brokers.
     def start_persistence_system(self):
         thread = threading.Thread(
             target = self.persistence_loop,
@@ -250,20 +221,21 @@ class Broker:
     def persistence_loop(self):
         while True:
             time.sleep(self.state_persist_interval)
-            self.persist_state()
+            with self.state_lock:
+                self.prune_seen_messages()
 
     # Exports only application state that should converge across brokers
     def export_replicated_state(self):
         with self.state_lock:
             return {
                 "state_version": self.state_version,
-                "current_activity": self.current_activity,
-                "jam_hosts": self.jam_hosts,
+                "current_activity": deepcopy(self.current_activity),
+                "jam_hosts": self.jam_hosts.copy(),
                 "jam_members": {
                     jam_id: sorted(list(members))
                     for jam_id, members in self.jam_members.items()
                 },
-                "jam_current_track": self.jam_current_track
+                "jam_current_track": deepcopy(self.jam_current_track)
             }
 
     # Applies newer replicated application state received after recovery
@@ -272,7 +244,7 @@ class Broker:
             state.get("state_version", 0)
         )
 
-        with self.state_lock:
+        with self.state_transaction():
             if remote_version < self.state_version:
                 return False
 
@@ -302,8 +274,8 @@ class Broker:
                 {}
             )
             self.state_version = remote_version
+            self.save_state()
 
-        self.persist_state()
         return True
 
     # Requests replicated state after startup so recovered brokers can catch up
@@ -313,6 +285,52 @@ class Broker:
             daemon = True
         )
         thread.start()
+        threading.Thread(target=self.replay_loop, daemon=True).start()
+
+    def replay_loop(self):
+        while True:
+            with self.state_lock:
+                positions = self.store.positions()
+            request = {
+                "type": "REPLAY_REQUEST",
+                "sender": self.broker_id,
+                "positions": positions,
+            }
+            for peer_id, status in self.peer_status.items():
+                if status["alive"]:
+                    self.send_peer_message(peer_id, request)
+            time.sleep(self.replay_interval)
+
+    def send_replay_batch(self, peer_id, positions):
+        if peer_id not in self.peer_status or not isinstance(positions, dict):
+            return
+        with self.state_lock:
+            batch = []
+            for origin in self.config:
+                after = positions.get(origin, 0)
+                if type(after) is int and 0 <= after < 2**63:
+                    batch.extend(self.store.missing_batch(origin, after, self.replay_batch_size))
+        if batch:
+            self.send_peer_message(peer_id, {
+                "type": "REPLAY_BATCH",
+                "sender": self.broker_id,
+                "publications": batch,
+            })
+
+    def receive_replay_batch(self, sender, batch):
+        if sender not in self.peer_status or not isinstance(batch, list):
+            return
+        if len(batch) > self.replay_batch_size * len(self.config):
+            return
+        publications = [Publication.model_validate(entry) for entry in batch]
+        with self.state_transaction():
+            accepted = 0
+            for publication in publications:
+                if self.accept_publication(publication, replay=True):
+                    self.update_clock(publication.lamport_timestamp)
+                    accepted += 1
+            if accepted:
+                self.save_state()
 
     def delayed_state_sync(self):
         time.sleep(4)
@@ -354,13 +372,28 @@ class Broker:
 
         self.send_peer_message(peer_id, message)
 
-    # Adds a message ID once and reports whether it was new
-    def mark_seen(self, message_id):
+    def prune_seen_messages(self):
+        now = time.time()
+        expired = [
+            message_id for message_id, expires_at in self.seen_messages.items()
+            if expires_at <= now
+        ]
+        for message_id in expired:
+            del self.seen_messages[message_id]
+
+    # Records an unexpired publication once, within the configured cache capacity.
+    def mark_seen(self, message_id, expires_at):
         with self.state_lock:
-            if message_id in self.seen_messages:
+            now = time.time()
+            if expires_at <= now or self.seen_messages.get(message_id, 0) > now:
                 return False
 
-            self.seen_messages.add(message_id)
+            self.seen_messages.pop(message_id, None)
+            if len(self.seen_messages) >= self.max_seen_messages:
+                _, evicted_expiration = self.seen_messages.popitem(last=False)
+                if evicted_expiration > now:
+                    self.seen_cache_evictions += 1
+            self.seen_messages[message_id] = expires_at
             return True
 
     # Creates an HMAC signature when broker authentication is enabled
@@ -399,6 +432,7 @@ class Broker:
     # Reports queue depth and reliability settings used for evaluation
     def get_metrics(self):
         with self.state_lock:
+            self.prune_seen_messages()
             return {
                 "broker": self.broker_id,
                 "state_version": self.state_version,
@@ -409,7 +443,15 @@ class Broker:
                 "dropped_messages": self.dropped_messages,
                 "max_queue_size": self.max_queue_size,
                 "gossip_fanout": self.gossip_fanout,
-                "peer_send_retries": self.peer_send_retries
+                "peer_send_retries": self.peer_send_retries,
+                "publication_ttl_seconds": self.publication_ttl,
+                "seen_cache_size": len(self.seen_messages),
+                "max_seen_messages": self.max_seen_messages,
+                "seen_cache_evictions": self.seen_cache_evictions,
+                "replay_positions": self.store.positions(),
+                "replayed_publications": self.replayed_publications,
+                "peer_bytes_sent": dict(self.peer_bytes_sent),
+                "peer_bytes_received": dict(self.peer_bytes_received)
             }
 
     # Hanldes subscriptions and publishes Jam membership when a user joins a session
@@ -417,18 +459,23 @@ class Broker:
         topic = subscription.topic
         subscriber_id  = subscription.subscriber_id
 
-        with self.state_lock:
+        with self.state_transaction():
             if topic not in self.subscriptions:
                 self.subscriptions[topic] = set()
 
+            first_subscriber = not self.subscriptions[topic]
             already_subscribed = (
                 subscriber_id in self.subscriptions[topic]
             )
 
             self.subscriptions[topic].add(subscriber_id)
+            self.store.subscribe(topic, subscriber_id)
 
             if subscriber_id not in self.message_queues:
                 self.message_queues[subscriber_id] = []
+
+        if first_subscriber:
+            self.advertise_interests()
 
         if topic.startswith("jam_session/") and not already_subscribed:
             jam_id = topic.split("/", 1)[1]
@@ -458,7 +505,7 @@ class Broker:
         topic = subscription.topic
         subscriber_id = subscription.subscriber_id
 
-        with self.state_lock:
+        with self.state_transaction():
             if topic not in self.subscriptions:
                 return {
                     "status": "error",
@@ -472,6 +519,11 @@ class Broker:
                 }
 
             self.subscriptions[topic].remove(subscriber_id)
+            self.store.unsubscribe(topic, subscriber_id)
+            last_subscriber = not self.subscriptions[topic]
+
+        if last_subscriber:
+            self.advertise_interests()
 
         if topic.startswith("jam_session/"):
             jam_id = topic.split("/", 1)[1]
@@ -499,48 +551,46 @@ class Broker:
     # Creates a publication, assigns a Lamport timestamp, delivers it locally, and starts gossip
     def publish(self, request: PublishRequest):
 
-        if request.message.event_type == "jam_invite":
+        first_subscriber = False
+        expires_at = time.time() + self.publication_ttl
 
-            jam_id = request.message.jam_id
-            host = request.message.host
+        with self.state_transaction():
+            if request.message.event_type == "jam_invite":
+                message = request.message
+                session_topic = f"jam_session/{message.jam_id}"
+                subscribers = self.subscriptions.setdefault(session_topic, set())
+                first_subscriber = not subscribers
+                subscribers.add(message.host)
+                self.store.subscribe(session_topic, message.host)
 
-            session_topic = f"jam_session/{jam_id}"
+            publication = Publication(
+                message_id=str(uuid.uuid4()),
+                topic=request.topic,
+                message=request.message,
+                origin=request.origin,
+                lamport_timestamp=self.increment_clock(),
+                origin_broker=self.broker_id,
+                sequence=self.store.next_sequence(self.broker_id)
+            )
+            self.accept_publication(publication)
+            self.save_state()
 
-            with self.state_lock:
-                if session_topic not in self.subscriptions:
-                    self.subscriptions[session_topic] = set()
+        self.mark_seen(publication.message_id, expires_at)
+        if first_subscriber:
+            self.advertise_interests()
 
-                self.subscriptions[session_topic].add(host)
-
-                if host not in self.message_queues:
-                    self.message_queues[host] = []
-
-        message_id = str(uuid.uuid4())
-
-        timestamp = self.increment_clock()
-
-        publication = Publication(
-            message_id = message_id,
-            topic = request.topic,
-            message = request.message,
-            origin = request.origin,
-            lamport_timestamp = timestamp
-        )
-
-        self.mark_seen(message_id)
-
-        self.process_application_event(publication)
-
-        self.deliver_local(publication)
-
-        self.gossip_publication(publication)
+        if publication.message.event_type == "new_release":
+            self.forward_to_interested_peers(publication, expires_at)
+        else:
+            # Activity and Jam events also maintain application state on every broker.
+            self.gossip_publication(publication, expires_at)
 
 
         return publication
 
     # Gets queued publications and clear them after retrieval
     def get_messages(self, subscriber_id: str):
-        with self.state_lock:
+        with self.state_transaction():
             if subscriber_id not in self.message_queues:
                 return []
 
@@ -548,6 +598,7 @@ class Broker:
 
             # Clear subscriber's queued publications after retrieving them
             self.message_queues[subscriber_id] = []
+            self.store.drain(subscriber_id)
 
             return messages
 
@@ -612,9 +663,11 @@ class Broker:
 
                 if len(queue) >= self.max_queue_size:
                     queue.pop(0)
+                    self.store.drop_oldest(subscriber_id)
                     self.dropped_messages += 1
 
                 queue.append(publication)
+                self.store.enqueue(subscriber_id, publication)
 
     # Updates the user's retained listening activity
     def update_current_activity(
@@ -774,8 +827,10 @@ class Broker:
 
                     session_topic = f"jam_session/{event.jam_id}"
 
-                    if session_topic in self.subscriptions:
-                        self.subscriptions[session_topic].discard(host)
+                    subscribers = self.subscriptions.get(session_topic, set())
+                    if host in subscribers:
+                        subscribers.remove(host)
+                        self.store.unsubscribe(session_topic, host)
         
             elif event.event_type == "jam_track_added":
                 track = {
@@ -804,8 +859,83 @@ class Broker:
                     publication.lamport_timestamp
                 )
 
+    def interest_snapshot(self):
+        with self.state_lock:
+            self.interest_sequence = max(time.time_ns(), self.interest_sequence + 1)
+            return {
+                "sequence": self.interest_sequence,
+                "topics": sorted(topic for topic, subscribers in self.subscriptions.items() if subscribers)
+            }
+
+    def advertise_interests(self):
+        snapshot = self.interest_snapshot()
+        for peer_id in self.peer_status:
+            self.send_peer_message(peer_id, {
+                "type": "INTEREST",
+                "sender": self.broker_id,
+                "interests": snapshot
+            })
+
+    def record_peer_interests(self, sender, snapshot):
+        if sender not in self.peer_status or not isinstance(snapshot, dict):
+            return False
+
+        sequence = snapshot.get("sequence")
+        topics = snapshot.get("topics")
+        if type(sequence) is not int or not isinstance(topics, list):
+            return False
+        if any(not isinstance(topic, str) for topic in topics):
+            return False
+
+        with self.state_lock:
+            previous = self.peer_interests.get(sender)
+            if previous is None or sequence > previous[0]:
+                self.peer_interests[sender] = (sequence, set(topics), time.monotonic())
+        return True
+
+    def forward_to_interested_peers(self, publication, expires_at):
+        freshness_limit = time.monotonic() - self.heartbeat_timeout
+        with self.state_lock:
+            targets = []
+            for peer_id, status in self.peer_status.items():
+                if not status["alive"]:
+                    continue
+                interests = self.peer_interests.get(peer_id)
+                if interests is None or interests[2] <= freshness_limit or publication.topic in interests[1]:
+                    targets.append(peer_id)
+
+        # In the full mesh, send once to each interested peer and each peer whose
+        # interests are unknown. A direct recipient does not forward the publication.
+        for peer_id in targets:
+            self.send_publication(peer_id, publication, expires_at, forward=False)
+
+    def send_publication(self, peer_id, publication, expires_at, forward):
+        if expires_at <= time.time():
+            return False
+
+        message = {
+            "type": "PUBLICATION",
+            "sender": self.broker_id,
+            "lamport_timestamp": self.increment_clock(),
+            "data": publication.model_dump(),
+            "expires_at": expires_at,
+            "forward": forward
+        }
+        sent = self.send_peer_message(peer_id, message)
+        if sent:
+            self.pretty_log(
+                "GOSSIP SENT" if forward else "PUBLICATION ROUTED",
+                {
+                    "Message ID": publication.message_id,
+                    "To": f"Broker {peer_id}",
+                    "Topic": publication.topic,
+                    "Lamport": message["lamport_timestamp"]
+                }
+            )
+        return sent
+
     # Gossip forwards a publication to one reachable peer while avoiding the immediate sender
-    def gossip_publication(self, publication, exclude_peer=None):
+    def gossip_publication(self, publication, expires_at, exclude_peer=None):
 
         available_peers = []
 
@@ -831,28 +961,8 @@ class Broker:
             if successful_sends >= self.gossip_fanout:
                 break
 
-            message = {
-                "type": "PUBLICATION",
-                "sender": self.broker_id,
-                "lamport_timestamp": self.increment_clock(),
-                "data": publication.model_dump()
-            }
-
-            sent = self.send_peer_message(peer_id, message)      
-
-            if sent:
-
+            if self.send_publication(peer_id, publication, expires_at, forward=True):
                 successful_sends += 1
-
-                self.pretty_log(
-                    "GOSSIP SENT",
-                    {
-                        "Message ID": publication.message_id,
-                        "To": f"Broker {peer_id}",
-                        "Topic": publication.topic,
-                        "Lamport": message["lamport_timestamp"]
-                    }
-                )
             else:
                 self.pretty_log(
                     "GOSSIP PEER UNREACHABLE",
@@ -886,16 +996,22 @@ class Broker:
 
         for attempt in range(attempts):
             try:
+                if message.get("expires_at", math.inf) <= time.time():
+                    return False
                 with socket.create_connection(
                     (
                         peer["host"],
                         peer["peer_port"]
                     ),
                     timeout = 2
-                ) as sock:
-
-                    data = json.dumps(outbound) + "\n"
-                    sock.sendall(data.encode())
+                ) as transport, self.peer_tls.connect(transport, peer_id) as sock:
+                    data = (json.dumps(outbound) + "\n").encode()
+                    sock.sendall(data)
+                    self.record_peer_bytes(self.peer_bytes_sent, message["type"], len(data))
+                    if message["type"] == "INTEREST":
+                        ack = sock.recv(1)
+                        self.record_peer_bytes(self.peer_bytes_received, "INTEREST_ACK", len(ack))
+                        return ack == b"1"
 
                 return True
 
@@ -904,6 +1020,10 @@ class Broker:
                     time.sleep(0.05 * (attempt + 1))
 
         return False
+
+    def record_peer_bytes(self, counters, message_type, count):
+        with self.state_lock:
+            counters[message_type] = counters.get(message_type, 0) + count
 
     # Starts the TCP listener used for broker-to-broker communication
     def start_peer_server(self):
@@ -958,10 +1078,10 @@ class Broker:
 
     # Buffers the TCP stream until complete newline-delimited JSON messages are received
     def handle_peer_connection(self, conn):
-
         try:
-
-            buffer = ""
+            conn.settimeout(5)
+            conn, peer_names = self.peer_tls.accept(conn)
+            buffer = b""
 
             while True:
 
@@ -970,19 +1090,32 @@ class Broker:
                 if not data:
                     break
 
-                buffer += data.decode()
+                buffer += data
 
-                while "\n" in buffer:
+                while b"\n" in buffer:
 
-                    line, buffer = buffer.split("\n", 1)
+                    line, buffer = buffer.split(b"\n", 1)
 
                     if not line:
                         continue
 
                     message = json.loads(line)
+                    if not isinstance(message, dict):
+                        return
+                    if not self.peer_tls.allows_sender(peer_names, message.get("sender")):
+                        return
+                    message_type = message.get("type", "UNKNOWN")
+                    if not isinstance(message_type, str):
+                        return
+                    self.record_peer_bytes(self.peer_bytes_received, message_type, len(line) + 1)
 
-                    self.handle_peer_message(message)
+                    if self.handle_peer_message(message):
+                        conn.sendall(b"1")
+                        self.record_peer_bytes(self.peer_bytes_sent, "INTEREST_ACK", 1)
 
+        except (OSError, ValueError):
+            # Failed handshakes and invalid or incomplete peer requests are discarded.
+            return
         finally:
 
             conn.close()
@@ -1008,24 +1141,28 @@ class Broker:
 
         if message_type == "PUBLICATION":
 
+            expires_at = message.get("expires_at")
+            if type(expires_at) not in (int, float) or not math.isfinite(expires_at):
+                return
+            if expires_at <= time.time():
+                return
+
             publication = Publication(
                 **message["data"]
             )
 
-            if not self.mark_seen(publication.message_id):
-
-                self.pretty_log(
-                    "DUPLICATE IGNORED",
-                    {
+            with self.state_transaction():
+                receive_timestamp = self.update_clock(message["lamport_timestamp"])
+                already_seen = self.seen_messages.get(publication.message_id, 0) > time.time()
+                if already_seen or not self.accept_publication(publication):
+                    self.pretty_log("DUPLICATE OR INVALID PUBLICATION IGNORED", {
                         "Message ID": publication.message_id,
-                        "From": f"Broker {message['sender']}"
-                    }
-                )
+                        "From": message.get("sender")
+                    })
+                    return
+                self.save_state()
 
-                return
-
-            receive_timestamp = self.update_clock(message["lamport_timestamp"])
-
+            self.mark_seen(publication.message_id, expires_at)
             event = publication.message
 
             details = {
@@ -1068,14 +1205,21 @@ class Broker:
                 details
             )
 
-            self.process_application_event(publication)
+            if message.get("forward"):
+                self.gossip_publication(
+                    publication,
+                    expires_at,
+                    exclude_peer=message["sender"]
+                )
 
-            self.deliver_local(publication)
+        elif message_type == "INTEREST":
+            return self.record_peer_interests(message.get("sender"), message.get("interests"))
 
-            self.gossip_publication(
-                publication, 
-                exclude_peer = message["sender"]
-            )
+        elif message_type == "REPLAY_REQUEST":
+            self.send_replay_batch(message.get("sender"), message.get("positions"))
+
+        elif message_type == "REPLAY_BATCH":
+            self.receive_replay_batch(message.get("sender"), message.get("publications"))
 
         elif message_type == "HEARTBEAT":
 
@@ -1092,6 +1236,8 @@ class Broker:
 
             if sender not in self.peer_status:
                 return
+
+            self.record_peer_interests(sender, message.get("interests"))
 
             # --Only for Debugging--
             # print(f"DEBUG peer_status = {self.peer_status}")
@@ -1264,12 +1410,14 @@ class Broker:
 
         while True:
 
+            interests = self.interest_snapshot()
             for peer_id in self.peer_status:
 
                 message = {
                     "type": "HEARTBEAT",
                     "sender": self.broker_id,
-                    "lamport_timestamp": self.increment_clock()
+                    "lamport_timestamp": self.increment_clock(),
+                    "interests": interests
                 }
 
                 self.send_peer_message(

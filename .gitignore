@@ -3,3 +3,6 @@ __pycache__/
 *.py[cod]
 state/
 data/
+.DS_Store
+certs/
+*.key

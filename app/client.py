@@ -10,6 +10,8 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+from tls import http_scheme, https_context
+
 
 class BrokerClient:
     def __init__(self, preferred_broker = None):
@@ -29,10 +31,13 @@ class BrokerClient:
                 broker_ids.remove(preferred_broker)
                 broker_ids.insert(0, preferred_broker)
 
+        scheme = http_scheme()
+        self.tls_context = https_context() if scheme == "https" else None
         self.brokers = [
             (
                 broker_id,
-                f"http://{config[broker_id]['host']}:{config[broker_id]['http_port']}"
+                f"{scheme}://{config[broker_id]['host']}:"
+                f"{os.environ.get(f'PUBSUB_{broker_id}_PORT', config[broker_id]['http_port'])}"
             )
             for broker_id in broker_ids
         ]
@@ -72,7 +77,8 @@ class BrokerClient:
             try:
                 with urllib.request.urlopen(
                     request,
-                    timeout = 5
+                    timeout = 5,
+                    context = self.tls_context
                 ) as response:
                     self.active_broker = broker_id
                     raw = response.read().decode()

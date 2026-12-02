@@ -12,10 +12,9 @@ from commands import Application, router as command_router
 # FastAPI provides the client-facing HTTP interface for one broker process
 app = FastAPI()
 
-config_path = (
-    Path(__file__).resolve().parent.parent
-    / "servers.json"
-)
+config_path = Path(os.environ.get(
+    "PUBSUB_CONFIG", Path(__file__).resolve().parent.parent / "servers.json"
+))
 
 with open(config_path, "r") as file:
     config = json.load(file)

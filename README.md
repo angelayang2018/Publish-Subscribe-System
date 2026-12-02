@@ -5,8 +5,13 @@
 ## Project Files
 
 ```text
-Publish-Subscibe-System/
+Publish-Subscribe-System/
     README.md
+    Dockerfile
+    compose.yaml
+    requirements.txt
+    servers.compose.json
+    scripts/generate_tls.py
     COMMANDS.txt
     servers.json
     .gitignore
@@ -14,19 +19,92 @@ Publish-Subscibe-System/
         main.py
         models.py
         broker.py
+        broker_store.py
+        tls.py
         database.py
         accounts.py
         music.py
         commands.py
         client.py
         benchmark.py
+        compose_benchmark.py
 ```
 
-The `data/` and `state/` directories are created locally at runtime. `data/`
-contains the SQLite application database, while `state/` contains broker snapshot
-files used for restart recovery. Both directories should remain excluded from Git.
+With native Python startup, `data/accounts.db` holds application data and
+`state/broker_<ID>.sqlite3` holds each broker's subscriptions, publication journal,
+and pending deliveries. The broker imports subscriptions and pending messages
+from a legacy JSON snapshot once when it initializes an empty SQLite database.
 
-## Dependencies and Setup Instructions
+## Docker Compose
+
+From the project root, generate development certificates with OpenSSL on the
+first run, set shared credentials, and start the brokers. Reuse the existing
+`certs/` directory on subsequent starts.
+
+```bash
+python3 scripts/generate_tls.py
+export PUBSUB_CA_FILE="$PWD/certs/ca.crt"
+export PUBSUB_HTTP_SCHEME=https
+export PUBSUB_API_KEY=replace-with-a-client-key
+export PUBSUB_PEER_SECRET=replace-with-a-peer-secret
+export PRETTY_LOGS=1
+docker compose up --build -d --wait
+curl --cacert "$PUBSUB_CA_FILE" https://127.0.0.1:8101/health
+```
+
+Compose runs three containers on a private bridge network. The host's HTTPS ports
+are 8101, 8102, and 8103, bound to loopback. The CLI and both benchmarks verify
+HTTPS using the configured CA. The CLI can run from the project root with
+`python3 app/client.py`.
+
+Broker traffic uses mutual TLS on the Compose network. The dialing broker verifies
+the destination's DNS identity, and the receiver checks that the sender field
+matches the DNS SAN in the connecting broker's certificate. Each container mounts
+only its own certificate and private key plus the public CA certificate, read-only.
+The generator keeps the CA signing key on the host. For a different certificate
+directory, set `PUBSUB_CERT_DIR` for Compose and point `PUBSUB_CA_FILE` at its CA
+certificate for host clients. Replace the development certificates with certificates
+issued for your deployment. Peer certificates need both server and client
+authentication usage and the DNS identities `broker-a`, `broker-b`, and
+`broker-c`. HTTPS clients must connect to a name or IP covered by the certificate.
+
+Each broker has a named volume mounted at `/var/lib/pubsub`
+and writes its own `broker_<ID>.sqlite3` there. Each container also has its
+own `accounts.db`. Accounts and playlists are local to the container's volume, so
+application login and playlist state do not follow a client to another broker.
+The optional native Python startup below uses plaintext on loopback for development.
+TLS covers connections in transit, while the SQLite volumes use ordinary
+filesystem storage.
+
+See [Performance Benchmark](#performance-benchmark) for the Compose commands.
+
+The load run reports mean and p95 publish-to-poll latency, delivered messages per
+second, delivery rate, and broker-to-broker payload bytes by message type. It
+reports both load-window traffic and cumulative traffic through journal
+convergence. The byte counts include peer control messages and exclude TCP/IP
+headers. The optional recovery run stops C, publishes through A while C is down,
+restarts C, and times receipt of the missed publication. Run it on a test cluster.
+Use `--project` for a named Compose project. `docker compose down` preserves
+the broker volumes.
+
+## Publication recovery
+
+Brokers commit publications and matching pending deliveries in the same SQLite
+transaction. Each publication has a broker of origin and a per-origin sequence
+number. Gossip and direct topic routing carry live updates. Brokers ask reachable
+peers for batches beyond their last contiguous sequence for each origin every
+two seconds by default (`PUBSUB_REPLAY_INTERVAL`). A missing earlier entry prevents the cursor from
+skipping the gap. SQLite rejects duplicate journal entries, including after
+restart. Replay can recover a publication after its live forwarding deadline.
+
+Peers synchronize the full journal, including releases that were routed only to
+interested brokers during live delivery. Replay checks current local subscriptions.
+The journal has no automatic retention policy, so provision disk space for its
+growth. The existing polling API removes pending messages when read, and the
+configured queue cap still drops the oldest pending message on overflow.
+Lost volumes and exactly-once client delivery are outside this recovery model.
+
+## Optional Native Python Setup
 
 The project requires Python 3, curl for manual testing, and the FastAPI, Uvicorn,
 and Pydantic Python packages. Linux or WSL can be used. SQLite is provided through
@@ -38,13 +116,13 @@ Python 3.
 Install the required Python packages using:
 
 ```bash
-python3 -m pip install fastapi uvicorn pydantic
+python3 -m pip install -r requirements.txt
 ```
 
 Make sure `servers.json` is in the project root and the Python source files are
 inside the `app` directory.
 
-The final tested security configuration uses:
+For the native loopback examples, set these development credentials:
 
 ```bash
 export PUBSUB_API_KEY=test-key
@@ -54,9 +132,9 @@ export PUBSUB_PEER_SECRET=test-secret
 `PUBSUB_API_KEY` protects client-facing application endpoints. The command-line
 client reads this value when it starts.
 
-`PUBSUB_PEER_SECRET` is shared by the brokers and is used to authenticate
-broker-to-broker messages with HMAC-SHA256. HMAC provides message authentication
-and integrity, but it does not encrypt HTTP or TCP traffic.
+`PUBSUB_PEER_SECRET` is shared by the brokers and provides message authentication
+and integrity with HMAC-SHA256. The Compose deployment additionally encrypts peer
+traffic with mutual TLS.
 
 The brokers use the following settings from `servers.json`:
 
@@ -67,11 +145,26 @@ The brokers use the following settings from `servers.json`:
 | C | 127.0.0.1 | 8103 | 9103 | 3 |
 
 The implementation also supports configurable Gossip fanout, heartbeat timing,
-bounded subscriber queues, peer-send retries, and periodic broker-state snapshots.
+bounded subscriber queues, peer-send retries, and periodic publication replay.
 The default Gossip fanout is 1 and the default maximum subscriber queue size is
 1000 messages.
 
-## Broker Startup Commands
+In the configured full mesh, new-release publications go directly to brokers
+with subscribers for the topic. Brokers advertise the first local subscription and
+the last removal, then refresh their topic lists in heartbeats. A reachable peer
+with unknown or stale interests also receives the publication. Track activity and
+Jam events continue to use gossip because every broker maintains that application
+state, including brokers without local subscribers.
+
+`PUBLICATION_TTL` sets the forwarding lifetime in seconds (default 60).
+`MAX_SEEN_MESSAGES` limits the per-broker duplicate cache (default 50,000).
+The deadline travels with the publication and does not expire messages already
+in subscriber queues. Use synchronized broker clocks and upgrade all brokers
+together for the current publication and replay protocol. Once the cache fills,
+the oldest entry is evicted. SQLite still rejects duplicate journal entries.
+Check `seen_cache_size` and `seen_cache_evictions` in `/metrics`.
+
+### Native Broker Startup Commands
 
 Open three terminals in the `app` directory and start the brokers using:
 
@@ -107,7 +200,7 @@ BROKER_ID=A python3 -m uvicorn main:app \
 
 Starting C, B, and A in this order reduces temporary leader changes during startup.
 Each broker starts its HTTP server, peer TCP listener, heartbeat failure detection,
-leader election system, periodic state persistence, and recovery synchronization.
+leader election system, SQLite persistence, and recovery synchronization.
 
 Under normal operation, C should become leader because it has the highest priority.
 
@@ -123,15 +216,19 @@ Enter `HELP` in the client to display the commands available during a session.
 
 ## Testing Instructions
 
-Start all three brokers first, then use another terminal for the following commands.
-Commands are shown for Linux or WSL.
+Start the TLS-enabled Docker Compose cluster above. Run the commands below from the
+project root with the same `PUBSUB_CA_FILE` and `PUBSUB_API_KEY` values in every
+test terminal. The examples use the default host ports.
 
-The `/health` endpoint remains public. The other protected HTTP examples include
-the configured API key:
+For the log-based steps, keep `PRETTY_LOGS=1` in the Compose environment and
+follow the broker logs in a separate terminal:
 
-```text
-X-API-Key: test-key
+```bash
+docker compose logs --follow broker-a broker-b broker-c
 ```
+
+The `/health` endpoint is public. The remaining endpoints in these examples
+require the configured API key.
 
 Run Steps 1 through 11 in order when demonstrating the full application because
 later Jam tests use activity created in earlier steps.
@@ -139,9 +236,9 @@ later Jam tests use activity created in earlier steps.
 ### Step 1: Verify Broker Health and Leader
 
 ```bash
-curl http://127.0.0.1:8101/health
-curl http://127.0.0.1:8102/health
-curl http://127.0.0.1:8103/health
+curl --cacert "$PUBSUB_CA_FILE" https://127.0.0.1:8101/health
+curl --cacert "$PUBSUB_CA_FILE" https://127.0.0.1:8102/health
+curl --cacert "$PUBSUB_CA_FILE" https://127.0.0.1:8103/health
 ```
 
 All three brokers should return status `"ok"`. Under normal operation, C should be
@@ -152,8 +249,8 @@ reported as leader.
 Subscribe Will to Angela's activity through Broker C:
 
 ```bash
-curl -X POST http://127.0.0.1:8103/subscribe \
-  -H "X-API-Key: test-key" \
+curl --cacert "$PUBSUB_CA_FILE" -X POST https://127.0.0.1:8103/subscribe \
+  -H "X-API-Key: $PUBSUB_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"subscriber_id":"will","topic":"activity/angela"}'
 ```
@@ -161,8 +258,8 @@ curl -X POST http://127.0.0.1:8103/subscribe \
 Publish Angela's activity through Broker A:
 
 ```bash
-curl -X POST http://127.0.0.1:8101/publish \
-  -H "X-API-Key: test-key" \
+curl --cacert "$PUBSUB_CA_FILE" -X POST https://127.0.0.1:8101/publish \
+  -H "X-API-Key: $PUBSUB_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "topic":"activity/angela",
@@ -179,8 +276,8 @@ curl -X POST http://127.0.0.1:8101/publish \
 Retrieve Will's messages through Broker C:
 
 ```bash
-curl -s http://127.0.0.1:8103/messages/will \
-  -H "X-API-Key: test-key" | python3 -m json.tool
+curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8103/messages/will \
+  -H "X-API-Key: $PUBSUB_API_KEY" | python3 -m json.tool
 ```
 
 Will should receive the activity publication even though the publish request entered
@@ -204,7 +301,7 @@ When the publication reaches a broker that already processed the same message ID
 the log should display:
 
 ```text
-DUPLICATE IGNORED
+DUPLICATE OR INVALID PUBLICATION IGNORED
 ```
 
 This demonstrates Gossip propagation and duplicate suppression.
@@ -237,8 +334,8 @@ This demonstrates logical ordering across broker processes.
 Subscribe Will to an artist topic:
 
 ```bash
-curl -X POST http://127.0.0.1:8103/subscribe \
-  -H "X-API-Key: test-key" \
+curl --cacert "$PUBSUB_CA_FILE" -X POST https://127.0.0.1:8103/subscribe \
+  -H "X-API-Key: $PUBSUB_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"subscriber_id":"will","topic":"artist/porter_robinson"}'
 ```
@@ -246,8 +343,8 @@ curl -X POST http://127.0.0.1:8103/subscribe \
 Publish a new release:
 
 ```bash
-curl -X POST http://127.0.0.1:8101/publish \
-  -H "X-API-Key: test-key" \
+curl --cacert "$PUBSUB_CA_FILE" -X POST https://127.0.0.1:8101/publish \
+  -H "X-API-Key: $PUBSUB_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "topic":"artist/porter_robinson",
@@ -264,8 +361,8 @@ curl -X POST http://127.0.0.1:8101/publish \
 Retrieve Will's messages:
 
 ```bash
-curl -s http://127.0.0.1:8103/messages/will \
-  -H "X-API-Key: test-key" | python3 -m json.tool
+curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8103/messages/will \
+  -H "X-API-Key: $PUBSUB_API_KEY" | python3 -m json.tool
 ```
 
 Will should receive the `new_release` event through the distributed Pub/Sub system.
@@ -275,8 +372,8 @@ Will should receive the `new_release` event through the distributed Pub/Sub syst
 Subscribe Will to Jam invitations:
 
 ```bash
-curl -X POST http://127.0.0.1:8102/subscribe \
-  -H "X-API-Key: test-key" \
+curl --cacert "$PUBSUB_CA_FILE" -X POST https://127.0.0.1:8102/subscribe \
+  -H "X-API-Key: $PUBSUB_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"subscriber_id":"will","topic":"jam/will"}'
 ```
@@ -284,8 +381,8 @@ curl -X POST http://127.0.0.1:8102/subscribe \
 Angela sends a Jam invitation:
 
 ```bash
-curl -X POST http://127.0.0.1:8101/publish \
-  -H "X-API-Key: test-key" \
+curl --cacert "$PUBSUB_CA_FILE" -X POST https://127.0.0.1:8101/publish \
+  -H "X-API-Key: $PUBSUB_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "topic":"jam/will",
@@ -301,8 +398,8 @@ curl -X POST http://127.0.0.1:8101/publish \
 Retrieve Will's messages:
 
 ```bash
-curl -s http://127.0.0.1:8102/messages/will \
-  -H "X-API-Key: test-key" | python3 -m json.tool
+curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8102/messages/will \
+  -H "X-API-Key: $PUBSUB_API_KEY" | python3 -m json.tool
 ```
 
 Will should receive a `jam_invite` event for `jam_001`.
@@ -312,8 +409,8 @@ Will should receive a `jam_invite` event for `jam_001`.
 Will accepts the Jam by subscribing to its session topic:
 
 ```bash
-curl -X POST http://127.0.0.1:8102/subscribe \
-  -H "X-API-Key: test-key" \
+curl --cacert "$PUBSUB_CA_FILE" -X POST https://127.0.0.1:8102/subscribe \
+  -H "X-API-Key: $PUBSUB_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"subscriber_id":"will","topic":"jam_session/jam_001"}'
 ```
@@ -336,8 +433,8 @@ Member        : will
 Check current activity:
 
 ```bash
-curl -s http://127.0.0.1:8103/activity \
-  -H "X-API-Key: test-key" | python3 -m json.tool
+curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8103/activity \
+  -H "X-API-Key: $PUBSUB_API_KEY" | python3 -m json.tool
 ```
 
 Angela and Will should show the same current Jam track and `jam_001` while they are
@@ -348,8 +445,8 @@ active members.
 Will adds a track:
 
 ```bash
-curl -X POST http://127.0.0.1:8102/publish \
-  -H "X-API-Key: test-key" \
+curl --cacert "$PUBSUB_CA_FILE" -X POST https://127.0.0.1:8102/publish \
+  -H "X-API-Key: $PUBSUB_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "topic":"jam_session/jam_001",
@@ -368,8 +465,8 @@ curl -X POST http://127.0.0.1:8102/publish \
 Check User Activity:
 
 ```bash
-curl -s http://127.0.0.1:8103/activity \
-  -H "X-API-Key: test-key" | python3 -m json.tool
+curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8103/activity \
+  -H "X-API-Key: $PUBSUB_API_KEY" | python3 -m json.tool
 ```
 
 All active Jam members should show `Dracula` as their current track.
@@ -379,8 +476,8 @@ All active Jam members should show `Dracula` as their current track.
 Will leaves the Jam:
 
 ```bash
-curl -X POST http://127.0.0.1:8102/unsubscribe \
-  -H "X-API-Key: test-key" \
+curl --cacert "$PUBSUB_CA_FILE" -X POST https://127.0.0.1:8102/unsubscribe \
+  -H "X-API-Key: $PUBSUB_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"subscriber_id":"will","topic":"jam_session/jam_001"}'
 ```
@@ -402,24 +499,24 @@ Member        : will
 Check activity again:
 
 ```bash
-curl -s http://127.0.0.1:8103/activity \
-  -H "X-API-Key: test-key" | python3 -m json.tool
+curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8103/activity \
+  -H "X-API-Key: $PUBSUB_API_KEY" | python3 -m json.tool
 ```
 
 Will keeps the last played track but is no longer associated with the Jam.
 
 ### Step 10: Demonstrate the Command-Line Application
 
-Open an authentication terminal for the contact used by Will. For example:
+Open an authentication terminal for Will. Use the same broker in both terminals because authentication requests and accounts are broker-local:
 
 ```bash
-PUBSUB_API_KEY=test-key python3 client.py --auth-terminal will@test.local
+CLIENT_BROKER=A PUBSUB_HTTP_SCHEME=https python3 app/client.py --auth-terminal will@test.local
 ```
 
 Open another terminal and start the normal client:
 
 ```bash
-PUBSUB_API_KEY=test-key python3 client.py
+CLIENT_BROKER=A PUBSUB_HTTP_SCHEME=https python3 app/client.py
 ```
 
 If the account does not already exist, use:
@@ -451,14 +548,14 @@ FEED
 
 The client also supports playlist, album, artist, following, User Activity, and Jam
 commands. If its current broker becomes unavailable, it automatically attempts
-another configured broker from `servers.json`.
+another configured broker from `servers.json`. In Compose, accounts and sessions remain local to the original broker.
 
 ### Step 11: Demonstrate Security, Persistence, and Metrics
 
 Verify that a protected endpoint rejects a request without the API key:
 
 ```bash
-curl -i http://127.0.0.1:8101/activity
+curl --cacert "$PUBSUB_CA_FILE" -i https://127.0.0.1:8101/activity
 ```
 
 The response should return HTTP 401.
@@ -466,26 +563,31 @@ The response should return HTTP 401.
 The same request should succeed with the API key:
 
 ```bash
-curl -s http://127.0.0.1:8101/activity \
-  -H "X-API-Key: test-key" | python3 -m json.tool
+curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8101/activity \
+  -H "X-API-Key: $PUBSUB_API_KEY" | python3 -m json.tool
 ```
 
 Check broker metrics:
 
 ```bash
-curl -s http://127.0.0.1:8101/metrics \
-  -H "X-API-Key: test-key" | python3 -m json.tool
+curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8101/metrics \
+  -H "X-API-Key: $PUBSUB_API_KEY" | python3 -m json.tool
 ```
 
 The metrics include the state version, queue depths, dropped-message count,
-configured maximum queue size, Gossip fanout, and peer-send retry count.
+configured queue limit, gossip fanout, peer-send retries, replay positions, and
+peer payload bytes by message type.
 
-Stop all three brokers with Ctrl+C and restart them using the normal startup
-commands. Do not delete the `data/` or `state/` directories.
+Stop and start all three containers with their existing named volumes:
+
+```bash
+docker compose stop
+docker compose up -d --wait
+```
 
 Account, social, playlist, album, and other SQLite data should remain available.
-Each broker also loads its local JSON snapshot and can synchronize replicated
-application state from another broker during recovery.
+Each broker restores local subscriptions and pending deliveries from SQLite and can
+synchronize application state and missed publications from peers during recovery.
 
 When `PUBSUB_PEER_SECRET` is enabled, broker TCP messages are authenticated with
 HMAC-SHA256. A message without a valid authentication value is rejected before its
@@ -499,12 +601,16 @@ a broker before checking `/health`.
 
 ### Failure Test 1: Non-Leader Broker Failure
 
-Stop Broker B using Ctrl+C in its terminal.
+Stop Broker B:
+
+```bash
+docker compose stop broker-b
+```
 
 After the timeout, check Broker A:
 
 ```bash
-curl http://127.0.0.1:8101/health
+curl --cacert "$PUBSUB_CA_FILE" https://127.0.0.1:8101/health
 ```
 
 Broker B should be reported unavailable while C remains leader.
@@ -513,8 +619,8 @@ To verify the remaining brokers still deliver publications, subscribe Will throu
 Broker C:
 
 ```bash
-curl -X POST http://127.0.0.1:8103/subscribe \
-  -H "X-API-Key: test-key" \
+curl --cacert "$PUBSUB_CA_FILE" -X POST https://127.0.0.1:8103/subscribe \
+  -H "X-API-Key: $PUBSUB_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"subscriber_id":"will","topic":"activity/angela"}'
 ```
@@ -522,8 +628,8 @@ curl -X POST http://127.0.0.1:8103/subscribe \
 Publish through Broker A:
 
 ```bash
-curl -X POST http://127.0.0.1:8101/publish \
-  -H "X-API-Key: test-key" \
+curl --cacert "$PUBSUB_CA_FILE" -X POST https://127.0.0.1:8101/publish \
+  -H "X-API-Key: $PUBSUB_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "topic":"activity/angela",
@@ -540,21 +646,26 @@ curl -X POST http://127.0.0.1:8101/publish \
 Retrieve the publication through Broker C:
 
 ```bash
-curl -s http://127.0.0.1:8103/messages/will \
-  -H "X-API-Key: test-key" | python3 -m json.tool
+curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8103/messages/will \
+  -H "X-API-Key: $PUBSUB_API_KEY" | python3 -m json.tool
 ```
 
 The remaining brokers should continue to propagate and deliver the publication.
 
 ### Failure Test 2: Leader Broker Failure and Bully Election
 
-Restart Broker B if needed, then stop Broker C.
+Start Broker B again, then stop Broker C:
+
+```bash
+docker compose up -d --wait --no-deps broker-b
+docker compose stop broker-c
+```
 
 After the timeout, check:
 
 ```bash
-curl http://127.0.0.1:8101/health
-curl http://127.0.0.1:8102/health
+curl --cacert "$PUBSUB_CA_FILE" https://127.0.0.1:8101/health
+curl --cacert "$PUBSUB_CA_FILE" https://127.0.0.1:8102/health
 ```
 
 C should be reported unavailable and B should become leader.
@@ -570,14 +681,15 @@ NEW LEADER
 ```
 
 The command-line client should also continue operating by attempting another
-configured broker without requiring the user to manually change ports.
+configured broker without requiring a port change. An account session on the
+stopped broker stays with that broker.
 
 To verify the surviving brokers still deliver publications, subscribe Will through
 Broker B:
 
 ```bash
-curl -X POST http://127.0.0.1:8102/subscribe \
-  -H "X-API-Key: test-key" \
+curl --cacert "$PUBSUB_CA_FILE" -X POST https://127.0.0.1:8102/subscribe \
+  -H "X-API-Key: $PUBSUB_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"subscriber_id":"will","topic":"activity/angela"}'
 ```
@@ -585,8 +697,8 @@ curl -X POST http://127.0.0.1:8102/subscribe \
 Publish through Broker A:
 
 ```bash
-curl -X POST http://127.0.0.1:8101/publish \
-  -H "X-API-Key: test-key" \
+curl --cacert "$PUBSUB_CA_FILE" -X POST https://127.0.0.1:8101/publish \
+  -H "X-API-Key: $PUBSUB_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "topic":"activity/angela",
@@ -603,30 +715,26 @@ curl -X POST http://127.0.0.1:8101/publish \
 Retrieve the publication through Broker B:
 
 ```bash
-curl -s http://127.0.0.1:8102/messages/will \
-  -H "X-API-Key: test-key" | python3 -m json.tool
+curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8102/messages/will \
+  -H "X-API-Key: $PUBSUB_API_KEY" | python3 -m json.tool
 ```
 
 The remaining brokers should continue accepting publications and subscriptions.
 
 ### Failure Test 3: Broker Recovery
 
-Restart Broker C:
+Start Broker C with its existing volume:
 
 ```bash
-PRETTY_LOGS=1 \
-PUBSUB_API_KEY=test-key \
-PUBSUB_PEER_SECRET=test-secret \
-BROKER_ID=C python3 -m uvicorn main:app \
-  --host 127.0.0.1 --port 8103 --no-access-log
+docker compose up -d --wait --no-deps broker-c
 ```
 
 After heartbeat communication resumes, check:
 
 ```bash
-curl http://127.0.0.1:8101/health
-curl http://127.0.0.1:8102/health
-curl http://127.0.0.1:8103/health
+curl --cacert "$PUBSUB_CA_FILE" https://127.0.0.1:8101/health
+curl --cacert "$PUBSUB_CA_FILE" https://127.0.0.1:8102/health
+curl --cacert "$PUBSUB_CA_FILE" https://127.0.0.1:8103/health
 ```
 
 The other brokers should report C as available again. Because C has the highest
@@ -640,58 +748,36 @@ STATE SYNCHRONIZED
 NEW LEADER
 ```
 
-Broker snapshots are periodically written to the `state/` directory. A restarted
-broker loads its local snapshot and can request replicated application state from
-another broker. Another broker's local subscriptions and subscriber queues are not
-copied during recovery.
+A restarted broker loads subscriptions and pending deliveries from its own SQLite
+database. It requests missing publications from peers and delivers the ones that
+match its local subscriptions. Subscription state and pending queues stay on their
+original broker.
+
+To verify replay of an update published while C was down, use the
+`--recovery` run in [Performance Benchmark](#performance-benchmark). Its output
+includes whether the outage publication was delivered and how long replay took.
 
 ## Performance Benchmark
 
-For performance testing, restart the three brokers with readable broker logs and
-Uvicorn access logs disabled:
-
-**Broker C**
-
-```bash
-PRETTY_LOGS=0 \
-PUBSUB_API_KEY=test-key \
-PUBSUB_PEER_SECRET=test-secret \
-BROKER_ID=C python3 -m uvicorn main:app \
-  --host 127.0.0.1 --port 8103 --no-access-log
-```
-
-**Broker B**
+For the TLS-enabled Compose cluster, turn off verbose broker logs and run the
+benchmark from the project root. Keep the API key, peer secret, and CA settings
+from the Compose setup in the same shell.
 
 ```bash
-PRETTY_LOGS=0 \
-PUBSUB_API_KEY=test-key \
-PUBSUB_PEER_SECRET=test-secret \
-BROKER_ID=B python3 -m uvicorn main:app \
-  --host 127.0.0.1 --port 8102 --no-access-log
+PRETTY_LOGS=0 docker compose up -d --wait
+python3 app/compose_benchmark.py --messages 100 --concurrency 10
+python3 app/compose_benchmark.py --messages 500 --concurrency 25 --recovery
 ```
 
-**Broker A**
-
-```bash
-PRETTY_LOGS=0 \
-PUBSUB_API_KEY=test-key \
-PUBSUB_PEER_SECRET=test-secret \
-BROKER_ID=A python3 -m uvicorn main:app \
-  --host 127.0.0.1 --port 8101 --no-access-log
-```
-
-Export the API key in the benchmark terminal:
+For the optional native loopback deployment, start the native brokers with
+`PRETTY_LOGS=0` and use the legacy benchmark from the project root:
 
 ```bash
 export PUBSUB_API_KEY=test-key
-```
-
-Run the benchmark from the `app` directory:
-
-```bash
-python3 benchmark.py 100 A C 1
-python3 benchmark.py 500 A C 10
-python3 benchmark.py 500 A C 100
+export PUBSUB_HTTP_SCHEME=http
+python3 app/benchmark.py 100 A C 1
+python3 app/benchmark.py 500 A C 10
+python3 app/benchmark.py 500 A C 100
 ```
 
 The arguments are:
@@ -708,7 +794,8 @@ running, it saves Angela's current activity and restores that activity after the
 timed benchmark completes. The benchmark does not run while Angela is in an active
 Jam.
 
-The final secured and persistent system produced:
+The earlier native Python benchmark, performed before the Compose and SQLite
+journal changes, produced:
 
 ```text
 MESSAGES    CONCURRENCY    DELIVERY RATE    THROUGHPUT       AVERAGE LATENCY

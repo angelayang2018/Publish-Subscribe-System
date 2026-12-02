@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -10,7 +11,8 @@ class Database:
             Path(__file__).resolve().parent.parent
             / "data"
         )
-        self.data_dir.mkdir(exist_ok = True)
+        self.data_dir = Path(os.environ.get("PUBSUB_DATA_DIR", self.data_dir))
+        self.data_dir.mkdir(parents=True, exist_ok=True)
         self.database_path = self.data_dir / "accounts.db"
 
         # Creates persistent application tables and enables SQLite write-ahead logging

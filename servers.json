@@ -1,18 +1,21 @@
 {
     "A": {
         "host": "127.0.0.1",
+        "tls_name": "broker-a",
         "http_port": 8101,
         "peer_port": 9101,
         "priority": 1
     },
     "B": {
         "host": "127.0.0.1",
+        "tls_name": "broker-b",
         "http_port": 8102,
         "peer_port": 9102,
         "priority": 2
     },
     "C": {
         "host": "127.0.0.1",
+        "tls_name": "broker-c",
         "http_port": 8103,
         "peer_port": 9103,
         "priority": 3
