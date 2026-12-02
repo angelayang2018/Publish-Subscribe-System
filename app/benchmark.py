@@ -49,12 +49,19 @@ def request_json(method, url, data=None):
 
         return json.loads(body)
 
+def acknowledge(messages_url, message_ids):
+    for start in range(0, len(message_ids), 1000):
+        request_json("POST", messages_url + "/ack", {"message_ids": message_ids[start:start + 1000]})
+
+
 # Concurrent mode measures publish request latency while multiple clients run in parallel.
 def run_concurrent_benchmark(
         message_count,
         concurrency,
         publish_url,
-        messages_url
+        messages_url,
+        topic,
+        origin,
 ):
 
     publish_latencies = []
@@ -63,13 +70,13 @@ def run_concurrent_benchmark(
 
     def publish_message(i):
         payload = {
-            "topic": "activity/angela",
+            "topic": topic,
             "message": {
                 "event_type": "track_started",
                 "track_name": f"Benchmark Track {i}",
                 "artist": "Benchmark Artist"
             },
-            "origin": "angela"
+            "origin": origin
         }
 
         start = time.perf_counter()
@@ -126,11 +133,9 @@ def run_concurrent_benchmark(
             messages_url
         )
 
-        for message in messages:
-            message_id = message["message_id"]
-
-            if message_id in published_ids:
-                delivered_ids.add(message_id)
+        received = [message["message_id"] for message in messages if message["message_id"] in published_ids]
+        acknowledge(messages_url, received)
+        delivered_ids.update(received)
 
         if len(delivered_ids) < len(published_ids):
             time.sleep(0.005)
@@ -194,14 +199,11 @@ def run_concurrent_benchmark(
 
 
 def run_benchmark(message_count, publisher_broker, subscriber_broker, concurrency):
-    publisher_port = BROKER_PORTS[publisher_broker]
-    subscriber_port = BROKER_PORTS[subscriber_broker]
-
-    publish_url = f"http://127.0.0.1:{publisher_port}/publish"
-
-    subscribe_url = f"http://127.0.0.1:{subscriber_port}/subscribe"
-
-    messages_url = f"http://127.0.0.1:{subscriber_port}/messages/will"
+    origin = f"benchmark-{uuid.uuid4()}"
+    topic = f"activity/{origin}"
+    subscription = {"subscriber_id": origin, "topic": topic}
+    publish_url = broker_url(publisher_broker, "publish")
+    messages_url = broker_url(subscriber_broker, f"messages/{origin}")
 
     print("-" * 60)
     print("\n--------PUBLISH/SUBSCRIBE PERFORMANCE BENCHMARK--------\n")
@@ -210,34 +212,22 @@ def run_benchmark(message_count, publisher_broker, subscriber_broker, concurrenc
     print(f"Publisher     : Broker {publisher_broker}")
     print(f"Subscriber    : Broker {subscriber_broker}")
     print(f"Concurrency   : {concurrency}")
-    print("Topic         : activity/angela")
+    print(f"Topic         : {topic}")
     print(" -" * 30)
 
-    # Subscribes the benchmark receiver and clear any queued messages
-    request_json(
-        "POST",
-        subscribe_url,
-        {
-            "subscriber_id": "will",
-            "topic": "activity/angela"
-        }
-    )
+    request_json("POST", broker_url(subscriber_broker, "subscribe"), subscription)
+    try:
+        if concurrency > 1:
+            run_concurrent_benchmark(message_count, concurrency, publish_url, messages_url, topic, origin)
+        else:
+            run_sequential_benchmark(message_count, publish_url, messages_url, topic, origin)
+    finally:
+        request_json("POST", broker_url(subscriber_broker, "unsubscribe"), subscription)
+        remaining = request_json("GET", messages_url)
+        acknowledge(messages_url, [message["message_id"] for message in remaining])
 
-    request_json(
-        "GET",
-        messages_url
-    )
 
-    if concurrency > 1:
-        run_concurrent_benchmark(
-            message_count,
-            concurrency,
-            publish_url,
-            messages_url
-        )
-
-        return
-
+def run_sequential_benchmark(message_count, publish_url, messages_url, topic, origin):
     # Sequential mode measures end-to-end publish to delivery latency
     latencies = []
     failures = 0
@@ -247,13 +237,13 @@ def run_benchmark(message_count, publisher_broker, subscriber_broker, concurrenc
     for i in range(message_count):
 
         payload = {
-            "topic": "activity/angela",
+            "topic": topic,
             "message": {
                 "event_type": "track_started",
                 "track_name": f"Benchmark Track {i}",
                 "artist": "Benchmark Artist"
             },
-            "origin": "angela"
+            "origin": origin
         }
 
         try:
@@ -285,6 +275,7 @@ def run_benchmark(message_count, publisher_broker, subscriber_broker, concurrenc
 
                         latency = (time.perf_counter() - start) * 1000
 
+                        acknowledge(messages_url, [message_id])
                         latencies.append(latency)
 
                         delivered = True
@@ -420,9 +411,11 @@ def verify_delivery(subscriber):
             "message": {"event_type": "new_release", "track_name": "Probe", "artist": "Benchmark"},
         })
         deadline = time.monotonic() + MESSAGE_TIMEOUT
+        messages_url = broker_url(subscriber, f"messages/{identity}")
         while time.monotonic() < deadline:
-            messages = request_json("GET", broker_url(subscriber, f"messages/{identity}"))
+            messages = request_json("GET", messages_url)
             if any(message["message_id"] == publication["message_id"] for message in messages):
+                acknowledge(messages_url, [publication["message_id"]])
                 return
             time.sleep(0.05)
         raise RuntimeError(f"Broker {subscriber} did not deliver the recovery probe")

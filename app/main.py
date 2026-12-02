@@ -2,10 +2,10 @@ import json
 import os
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 
 from broker import Broker
-from models import PublishRequest, Subscription
+from models import Acknowledgment, PublishRequest, Subscription
 
 # FastAPI provides the client-facing HTTP interface for one broker process
 app = FastAPI()
@@ -81,8 +81,13 @@ def publish(request: PublishRequest):
     return broker.publish(request)
 
 @app.get("/messages/{subscriber_id}")
-def get_messages(subscriber_id: str):
+def get_messages(subscriber_id: str, response: Response):
+    response.headers["Cache-Control"] = "no-store"
     return broker.get_messages(subscriber_id)
+
+@app.post("/messages/{subscriber_id}/ack")
+def acknowledge_messages(subscriber_id: str, acknowledgment: Acknowledgment):
+    return {"acknowledged": broker.acknowledge_messages(subscriber_id, acknowledgment.message_ids)}
 
 @app.get("/subscriptions")
 def get_subscriptions():

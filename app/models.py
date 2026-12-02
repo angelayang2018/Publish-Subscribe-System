@@ -5,7 +5,7 @@ the publisher and the subscriber.
 Application events carried by the distributed Pub/Sub System.
 '''
 from typing import Literal
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class TrackStartedEvent(BaseModel):
@@ -80,3 +80,7 @@ class PublishRequest(BaseModel):
     topic: str
     message: SpotifyEvent
     origin: str
+
+
+class Acknowledgment(BaseModel):
+    message_ids: list[str] = Field(min_length=1, max_length=1000)

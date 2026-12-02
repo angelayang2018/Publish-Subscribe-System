@@ -132,6 +132,26 @@ log viewer. For local Python brokers, read the logs in their startup terminals.
 Run Steps 1 through 9 in order when demonstrating the full application because
 later Jam tests use activity created in earlier steps.
 
+### Reading and acknowledging messages
+
+`GET /messages/{subscriber_id}` returns pending messages in queue order. Reads
+leave the inbox intact, so polling again returns the same `message_id` until the
+client acknowledges it. After processing a message, acknowledge it on the same
+broker and subscriber inbox. For example, replace `MESSAGE_ID` with the ID
+returned by Broker C:
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8103/messages/will/ack \
+  -H "Content-Type: application/json" \
+  -d '{"message_ids":["MESSAGE_ID"]}'
+```
+
+The response reports how many pending entries the broker removed. You can send
+up to 1,000 IDs per request. Retrying an acknowledgment is safe. An ID that is
+already acknowledged or absent from that inbox contributes zero to the count.
+Acknowledge the messages you process during the tests below so later reads show
+new deliveries.
+
 ### Step 1: Verify Broker Health and Leader
 
 ```bash
@@ -568,15 +588,19 @@ entry. Each broker assigns sequence numbers using its own SQLite log.
 To verify recovery, subscribe a test subscriber to a topic on C. Stop C with
 `docker compose stop broker-c`, publish to that topic on A, then bring C back
 with `docker compose start broker-c`. Poll that subscriber's inbox on C without
-resubscribing. Compare the returned message ID with A's publish response. Repeat
-the inbox read after another sync round to check that the publication was queued
-once. The same test can be run with a temporary Compose network disconnect
-while C stays running.
+resubscribing. Compare the returned message ID with A's publish response. Read
+again before acknowledging and verify that you get the same ID. Acknowledge it,
+then check after another sync round that it does not reappear. The same test can
+be run with a temporary Compose network disconnect while C stays running.
 
+The broker offers **at-least-once delivery** for messages that reach a subscriber's
+durable inbox. Readers can see a message multiple times, so clients should
+deduplicate by `message_id` and acknowledge only after processing succeeds.
+Unsubscribing stops future matches and leaves already queued messages pending.
 Subscriptions are matched when a broker first processes a publication, including
-during catch-up. The inbox API still clears messages when read. A successful
-publish commits one local copy before gossip, so recovery depends on a broker
-retaining the publication. The log currently has no automatic retention limit.
+during catch-up. A successful publish commits one local copy before gossip, so
+recovery depends on a broker retaining the publication. The log currently has no
+automatic retention limit.
 
 Run the recovery regression tests from the repository root:
 

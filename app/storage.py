@@ -41,6 +41,26 @@ class BrokerStorage:
                 sequence INTEGER NOT NULL
             );
         """)
+        self.migrate_delivery_queue()
+
+    def migrate_delivery_queue(self):
+        with self.transaction():
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in self.db.execute("PRAGMA table_xinfo(delivery_queue)")}
+            if "message_id" not in columns:
+                self.db.execute("""
+                    ALTER TABLE delivery_queue ADD COLUMN message_id TEXT GENERATED ALWAYS AS
+                    (json_extract(payload, '$.message_id')) VIRTUAL NOT NULL
+                """)
+                self.db.execute("""
+                    DELETE FROM delivery_queue WHERE id NOT IN (
+                        SELECT MIN(id) FROM delivery_queue GROUP BY subscriber, message_id
+                    )
+                """)
+            self.db.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS delivery_message
+                ON delivery_queue (subscriber, message_id)
+            """)
 
     @contextmanager
     def transaction(self):
@@ -76,15 +96,20 @@ class BrokerStorage:
         self.db.execute("""
             INSERT INTO delivery_queue (subscriber, payload)
             SELECT subscriber, ? FROM subscriptions WHERE topic = ?
+            ON CONFLICT(subscriber, message_id) DO NOTHING
         """, (publication.model_dump_json(exclude_none=False), publication.topic))
 
-    def drain(self, subscriber):
+    def pending(self, subscriber):
         rows = self.db.execute(
             "SELECT payload FROM delivery_queue WHERE subscriber = ? ORDER BY id", (subscriber,)
-        ).fetchall()
-        messages = [Publication.model_validate_json(payload) for (payload,) in rows]
-        self.db.execute("DELETE FROM delivery_queue WHERE subscriber = ?", (subscriber,))
-        return messages
+        )
+        return [Publication.model_validate_json(payload) for (payload,) in rows]
+
+    def acknowledge(self, subscriber, message_ids):
+        return self.db.executemany(
+            "DELETE FROM delivery_queue WHERE subscriber = ? AND message_id = ?",
+            ((subscriber, message_id) for message_id in message_ids),
+        ).rowcount
 
     def next_sequence(self, broker_id):
         return self.db.execute(

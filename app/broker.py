@@ -156,8 +156,12 @@ class Broker:
             return receive_timestamp
 
     def get_messages(self, subscriber_id: str):
+        with self.storage.lock:
+            return self.storage.pending(subscriber_id)
+
+    def acknowledge_messages(self, subscriber_id: str, message_ids: list[str]):
         with self.storage.transaction():
-            return self.storage.drain(subscriber_id)
+            return self.storage.acknowledge(subscriber_id, message_ids)
 
     def get_subscriptions(self):
         with self.storage.lock:
