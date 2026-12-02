@@ -2,6 +2,9 @@ x-broker: &broker
   build: .
 
 x-broker-env: &broker-env
+  BROKER_CERT_DIR: /run/pubsub/broker
+  PEER_CA_FILE: /run/pubsub/peer-ca.crt
+  CLIENT_ACL_FILE: /run/pubsub/clients.json
   BROKER_DATA_DIR: /var/lib/pubsub
   PEER_BIND_HOST: 0.0.0.0
   PEER_HOST_A: broker-a
@@ -19,6 +22,9 @@ services:
       - "127.0.0.1:8101:8000"
     volumes:
       - broker-a-data:/var/lib/pubsub
+      - "${PUBSUB_SECURITY_DIR:-${HOME}/.pubsub/security}/broker-a:/run/pubsub/broker:ro"
+      - "${PUBSUB_SECURITY_DIR:-${HOME}/.pubsub/security}/peer-ca.crt:/run/pubsub/peer-ca.crt:ro"
+      - "${PUBSUB_SECURITY_DIR:-${HOME}/.pubsub/security}/clients.json:/run/pubsub/clients.json:ro"
 
   broker-b:
     <<: *broker
@@ -29,6 +35,9 @@ services:
       - "127.0.0.1:8102:8000"
     volumes:
       - broker-b-data:/var/lib/pubsub
+      - "${PUBSUB_SECURITY_DIR:-${HOME}/.pubsub/security}/broker-b:/run/pubsub/broker:ro"
+      - "${PUBSUB_SECURITY_DIR:-${HOME}/.pubsub/security}/peer-ca.crt:/run/pubsub/peer-ca.crt:ro"
+      - "${PUBSUB_SECURITY_DIR:-${HOME}/.pubsub/security}/clients.json:/run/pubsub/clients.json:ro"
 
   broker-c:
     <<: *broker
@@ -39,6 +48,9 @@ services:
       - "127.0.0.1:8103:8000"
     volumes:
       - broker-c-data:/var/lib/pubsub
+      - "${PUBSUB_SECURITY_DIR:-${HOME}/.pubsub/security}/broker-c:/run/pubsub/broker:ro"
+      - "${PUBSUB_SECURITY_DIR:-${HOME}/.pubsub/security}/peer-ca.crt:/run/pubsub/peer-ca.crt:ro"
+      - "${PUBSUB_SECURITY_DIR:-${HOME}/.pubsub/security}/clients.json:/run/pubsub/clients.json:ro"
 
 volumes:
   broker-a-data:

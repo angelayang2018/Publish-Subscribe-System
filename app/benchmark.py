@@ -1,5 +1,8 @@
 import argparse
 import json
+import os
+import ssl
+from functools import lru_cache
 import subprocess
 import uuid
 from pathlib import Path
@@ -20,9 +23,16 @@ BROKER_PORTS = {
 MESSAGE_TIMEOUT = 2.0
 
 
-def request_json(method, url, data=None):
+@lru_cache(maxsize=1)
+def client_credentials():
+    directory = Path(os.environ.get("PUBSUB_SECURITY_DIR", Path.home() / ".pubsub/security")).expanduser()
+    token_file = Path(os.environ.get("PUBSUB_TOKEN_FILE", directory / "tokens" / "benchmark"))
+    return ssl.create_default_context(cafile=directory / "http-ca.crt"), token_file.read_text().strip()
 
-    headers = {}
+
+def request_json(method, url, data=None):
+    context, token = client_credentials()
+    headers = {"Authorization": f"Bearer {token}"}
 
     if data is not None:
         body = json.dumps(data).encode()
@@ -39,7 +49,7 @@ def request_json(method, url, data=None):
 
     with urllib.request.urlopen(
         request,
-        timeout=5
+        timeout=5, context=context
     ) as response:
 
         body = response.read().decode()
@@ -72,7 +82,7 @@ def run_concurrent_benchmark(
         payload = {
             "topic": topic,
             "message": {
-                "event_type": "track_started",
+                "event_type": "new_release",
                 "track_name": f"Benchmark Track {i}",
                 "artist": "Benchmark Artist"
             },
@@ -199,8 +209,8 @@ def run_concurrent_benchmark(
 
 
 def run_benchmark(message_count, publisher_broker, subscriber_broker, concurrency):
-    origin = f"benchmark-{uuid.uuid4()}"
-    topic = f"activity/{origin}"
+    origin = "benchmark"
+    topic = f"benchmark/{uuid.uuid4()}"
     subscription = {"subscriber_id": origin, "topic": topic}
     publish_url = broker_url(publisher_broker, "publish")
     messages_url = broker_url(subscriber_broker, f"messages/{origin}")
@@ -224,7 +234,7 @@ def run_benchmark(message_count, publisher_broker, subscriber_broker, concurrenc
     finally:
         request_json("POST", broker_url(subscriber_broker, "unsubscribe"), subscription)
         remaining = request_json("GET", messages_url)
-        acknowledge(messages_url, [message["message_id"] for message in remaining])
+        acknowledge(messages_url, [message["message_id"] for message in remaining if message["topic"] == topic])
 
 
 def run_sequential_benchmark(message_count, publish_url, messages_url, topic, origin):
@@ -239,7 +249,7 @@ def run_sequential_benchmark(message_count, publish_url, messages_url, topic, or
         payload = {
             "topic": topic,
             "message": {
-                "event_type": "track_started",
+                "event_type": "new_release",
                 "track_name": f"Benchmark Track {i}",
                 "artist": "Benchmark Artist"
             },
@@ -371,7 +381,7 @@ def run_sequential_benchmark(message_count, publish_url, messages_url, topic, or
 
 
 def broker_url(broker, path):
-    return f"http://127.0.0.1:{BROKER_PORTS[broker]}/{path}"
+    return f"https://127.0.0.1:{BROKER_PORTS[broker]}/{path}"
 
 
 def peer_totals():
@@ -401,12 +411,13 @@ def wait_for_leader(brokers, leader, timeout=30):
 
 
 def verify_delivery(subscriber):
-    identity = f"recovery-{uuid.uuid4()}"
-    subscription = {"subscriber_id": identity, "topic": identity}
+    identity = "benchmark"
+    topic = f"benchmark/{uuid.uuid4()}"
+    subscription = {"subscriber_id": identity, "topic": topic}
     request_json("POST", broker_url(subscriber, "subscribe"), subscription)
     try:
         publication = request_json("POST", broker_url("A", "publish"), {
-            "topic": identity,
+            "topic": topic,
             "origin": identity,
             "message": {"event_type": "new_release", "track_name": "Probe", "artist": "Benchmark"},
         })

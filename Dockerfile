@@ -8,4 +8,4 @@ COPY servers.json .
 COPY app/ app/
 
 WORKDIR /srv/pubsub/app
-CMD ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+CMD ["python", "serve.py", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]

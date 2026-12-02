@@ -1,0 +1,18 @@
+{
+  "angela": {
+    "publish": ["activity/angela", "jam/will", "jam_session/jam_001"],
+    "subscribe": ["activity/angela", "jam_session/jam_001"]
+  },
+  "will": {
+    "publish": ["jam_session/jam_001"],
+    "subscribe": ["activity/angela", "artist/porter_robinson", "jam/will", "jam_session/jam_001"]
+  },
+  "porter_robinson": {
+    "publish": ["artist/porter_robinson"],
+    "subscribe": []
+  },
+  "benchmark": {
+    "publish": ["benchmark/*"],
+    "subscribe": ["benchmark/*"]
+  }
+}

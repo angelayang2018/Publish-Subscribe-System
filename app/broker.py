@@ -1,5 +1,6 @@
 import json
 import socket
+import ssl
 import threading
 import uuid
 
@@ -11,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from storage import BrokerStorage
+from security import peer_contexts, peer_name
 
 from models import (
     Publication, PublishRequest, Subscription,
@@ -466,7 +468,8 @@ class Broker:
 
                 data = json.dumps(message) + "\n"
                 payload = data.encode()
-                sock.sendall(payload)
+                with self.peer_client_tls.wrap_socket(sock, server_hostname=peer_name(peer_id)) as secure:
+                    secure.sendall(payload)
 
             category = (
                 "publication" if message["type"] in {"PUBLICATION", "SYNC_PUBLICATIONS"} else "control"
@@ -485,6 +488,7 @@ class Broker:
 
     # Starts the TCP listener used for broker-to-broker communication
     def start_peer_server(self):
+        self.peer_server_tls, self.peer_client_tls = peer_contexts(self.broker_id)
 
         thread = threading.Thread(
             target=self.run_tcp_server,
@@ -518,13 +522,13 @@ class Broker:
 
         print(
             f"[{self.broker_id}] "
-            f"[TCP] listening on "
+            f"[mTLS] listening on "
             f"{self.host}:{self.peer_port}"
         )
 
         while True:
 
-            conn, addr = server_socket.accept()
+            conn, _ = server_socket.accept()
 
             thread = threading.Thread(
                 target = self.handle_peer_connection,
@@ -534,36 +538,26 @@ class Broker:
 
             thread.start()
 
-    # Buffers the TCP stream until complete newline-delimited JSON messages are received
     def handle_peer_connection(self, conn):
-
         try:
-
-            buffer = b""
-
-            while True:
-
-                data = conn.recv(4096)
-
-                if not data:
-                    break
-
-                buffer += data
-
-                while b"\n" in buffer:
-
-                    line, buffer = buffer.split(b"\n", 1)
-
-                    if not line:
-                        continue
-
-                    message = json.loads(line)
-
-                    self.handle_peer_message(message)
-
-        finally:
-
-            conn.close()
+            with conn:
+                conn.settimeout(2)
+                with self.peer_server_tls.wrap_socket(conn, server_side=True) as secure:
+                    names = set(secure.getpeercert().get("subjectAltName", ()))
+                    matches = [peer for peer in self.peer_status if ("DNS", peer_name(peer)) in names]
+                    if len(matches) != 1:
+                        return
+                    sender = matches[0]
+                    with secure.makefile("rb") as stream:
+                        for line in stream:
+                            message = json.loads(line)
+                            if not isinstance(message, dict) or message.get("sender") != sender:
+                                return
+                            if message.get("type") == "COORDINATOR" and message.get("leader") != sender:
+                                return
+                            self.handle_peer_message(message)
+        except (ssl.SSLError, OSError, ValueError):
+            self.pretty_log("PEER CONNECTION REJECTED", {"Transport": "mTLS"})
 
     # Processes publications, heartbeats, election messages, and coordinator announcements
     def handle_peer_message(self, message):

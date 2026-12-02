@@ -17,8 +17,9 @@ Publish-Subscribe-System/
 
 ## Dependencies and Setup Instructions
 
-The project requires Python 3, curl for manual testing, and the FastAPI, Uvicorn,
-and Pydantic Python packages. Linux or WSL can be used.
+The project requires Python 3 and the `openssl` command. Install the Python
+dependencies for local broker startup. The Docker image installs them when built.
+Use `curl` for the manual tests.
 
 Install the required Python packages using:
 
@@ -31,11 +32,60 @@ Make sure `servers.json` is in the project root and `main.py`, `models.py`,
 
 The brokers use the following settings from `servers.json`:
 
-| Broker | Address | HTTP Port | Peer TCP Port | Priority |
+| Broker | Address | HTTPS Port | Peer TLS Port | Priority |
 |---|---|---:|---:|---:|
 | A | 127.0.0.1 | 8101 | 9101 | 1 |
 | B | 127.0.0.1 | 8102 | 9102 | 2 |
 | C | 127.0.0.1 | 8103 | 9103 | 3 |
+
+## TLS and Client Tokens
+
+Before starting the brokers, run this from the repository root:
+
+```bash
+python3 scripts/setup_security.py
+```
+
+The script creates local certificate authorities, one HTTPS certificate and one
+peer certificate per broker, and random bearer tokens for the identities in
+`client-policy.json`. It stores them under `~/.pubsub/security` by default. Set
+`PUBSUB_SECURITY_DIR` to an absolute path outside the repository to use a
+different location. Keep the private keys and tokens in that directory private.
+
+Paste this helper into the host terminal where you run the examples:
+
+```bash
+pubsub_curl() {
+  local identity="$1" security_dir="${PUBSUB_SECURITY_DIR:-$HOME/.pubsub/security}"
+  shift
+  printf 'header = "Authorization: Bearer %s"\n' "$(cat "$security_dir/tokens/$identity")" |
+    curl --config - --cacert "$security_dir/http-ca.crt" "$@"
+}
+```
+
+HTTPS clients verify the local HTTP CA. On peer connections, each side presents
+a certificate signed by a separate peer CA. The receiving broker requires the
+certificate's broker name to match the sender named in the message. Compose
+mounts only each broker's own leaf keys and certificates, the public peer CA
+certificate, and the token hashes and policy file. CA signing keys and raw
+client tokens stay on the host.
+
+Tokens bind requests to one identity. For example, Will can subscribe to
+Angela's activity and read or acknowledge his own inbox. Angela can publish
+under her identity to her authorized topics. The Jam demo explicitly authorizes
+`jam_session/jam_001`. Policies have separate `publish` and `subscribe` lists
+with exact topics or prefix rules such as `benchmark/*`. Missing or invalid
+tokens return HTTP 401. A valid token used outside its policy returns HTTP 403.
+
+To add an identity or update topics, edit `client-policy.json` and rerun the
+setup script. It issues tokens for new identities and keeps existing tokens.
+Apply the policy by restarting local broker processes or running
+`docker compose up -d --force-recreate`. To rotate a token, remove that
+identity's token file before rerunning setup and applying the policy. The
+benchmark automatically reads the `benchmark` token and verifies the HTTP CA.
+To renew the local certificates, rerun setup with `--renew-certificates` and
+recreate the brokers. Renewal replaces the CAs and keeps client tokens. Reload the
+HTTP CA in any clients that cached the old certificate.
 
 ## Docker Compose Deployment
 
@@ -44,12 +94,12 @@ From the repository root, start the three independent broker containers:
 ```bash
 docker compose up --build -d
 docker compose ps
-curl http://127.0.0.1:8101/health
-curl http://127.0.0.1:8102/health
-curl http://127.0.0.1:8103/health
+pubsub_curl benchmark https://127.0.0.1:8101/health
+pubsub_curl benchmark https://127.0.0.1:8102/health
+pubsub_curl benchmark https://127.0.0.1:8103/health
 ```
 
-The brokers use service names on the Compose network. Only the client HTTP ports
+The brokers use service names on the Compose network. Only the client HTTPS ports
 are published on the host, bound to loopback. Wait until all three health responses
 report C as leader before running the benchmarks. The local Python startup
 commands below also remain available.
@@ -69,7 +119,7 @@ the percentage of requested publications retrieved by the subscriber.
 Run `--overhead` on an idle cluster. It reports the change in successful
 broker-to-broker sends and serialized payload bytes across all three brokers
 during the run, with publication and control traffic reported separately.
-TCP/IP headers, failed sends, and client HTTP traffic are excluded. These are
+TLS framing and handshakes, TCP/IP headers, failed sends, and client HTTPS traffic are excluded. These are
 snapshots, so sends still in flight when the benchmark ends can fall outside
 the measurement window.
 
@@ -89,23 +139,23 @@ Open three terminals in the `app` directory and start the brokers using:
 **Broker C**
 
 ```bash
-BROKER_ID=C python3 -m uvicorn main:app --host 127.0.0.1 --port 8103
+BROKER_ID=C python3 serve.py --port 8103
 ```
 
 **Broker B**
 
 ```bash
-BROKER_ID=B python3 -m uvicorn main:app --host 127.0.0.1 --port 8102
+BROKER_ID=B python3 serve.py --port 8102
 ```
 
 **Broker A**
 
 ```bash
-BROKER_ID=A python3 -m uvicorn main:app --host 127.0.0.1 --port 8101
+BROKER_ID=A python3 serve.py --port 8101
 ```
 
 Starting C, B, and A in this order reduces temporary leader changes during startup.
-Each broker starts its HTTP server, peer TCP listener, heartbeat failure detection,
+Each broker starts its HTTPS server, peer TLS listener, heartbeat failure detection,
 and leader election system.
 
 Use Ctrl+C in each broker terminal to stop the processes.
@@ -141,7 +191,7 @@ broker and subscriber inbox. For example, replace `MESSAGE_ID` with the ID
 returned by Broker C:
 
 ```bash
-curl -fsS -X POST http://127.0.0.1:8103/messages/will/ack \
+pubsub_curl will -fsS -X POST https://127.0.0.1:8103/messages/will/ack \
   -H "Content-Type: application/json" \
   -d '{"message_ids":["MESSAGE_ID"]}'
 ```
@@ -155,9 +205,9 @@ new deliveries.
 ### Step 1: Verify Broker Health and Leader
 
 ```bash
-curl http://127.0.0.1:8101/health
-curl http://127.0.0.1:8102/health
-curl http://127.0.0.1:8103/health
+pubsub_curl benchmark https://127.0.0.1:8101/health
+pubsub_curl benchmark https://127.0.0.1:8102/health
+pubsub_curl benchmark https://127.0.0.1:8103/health
 ```
 
 All three brokers should return status `"ok"`. Under normal operation, C should be
@@ -168,7 +218,7 @@ reported as leader.
 Subscribe Will to Angela's activity through Broker C:
 
 ```bash
-curl -X POST http://127.0.0.1:8103/subscribe \
+pubsub_curl will -X POST https://127.0.0.1:8103/subscribe \
   -H "Content-Type: application/json" \
   -d '{"subscriber_id":"will","topic":"activity/angela"}'
 ```
@@ -176,7 +226,7 @@ curl -X POST http://127.0.0.1:8103/subscribe \
 Publish Angela's activity through Broker A:
 
 ```bash
-curl -X POST http://127.0.0.1:8101/publish \
+pubsub_curl angela -X POST https://127.0.0.1:8101/publish \
   -H "Content-Type: application/json" \
   -d '{
     "topic":"activity/angela",
@@ -193,7 +243,7 @@ curl -X POST http://127.0.0.1:8101/publish \
 Retrieve Will's messages through Broker C:
 
 ```bash
-curl -s http://127.0.0.1:8103/messages/will | python3 -m json.tool
+pubsub_curl will -s https://127.0.0.1:8103/messages/will | python3 -m json.tool
 ```
 
 Will should receive the activity publication even though the publish request entered
@@ -250,7 +300,7 @@ This demonstrates logical ordering across broker processes.
 Subscribe Will to an artist topic:
 
 ```bash
-curl -X POST http://127.0.0.1:8103/subscribe \
+pubsub_curl will -X POST https://127.0.0.1:8103/subscribe \
   -H "Content-Type: application/json" \
   -d '{"subscriber_id":"will","topic":"artist/porter_robinson"}'
 ```
@@ -258,7 +308,7 @@ curl -X POST http://127.0.0.1:8103/subscribe \
 Publish a new release:
 
 ```bash
-curl -X POST http://127.0.0.1:8101/publish \
+pubsub_curl porter_robinson -X POST https://127.0.0.1:8101/publish \
   -H "Content-Type: application/json" \
   -d '{
     "topic":"artist/porter_robinson",
@@ -275,7 +325,7 @@ curl -X POST http://127.0.0.1:8101/publish \
 Retrieve Will's messages:
 
 ```bash
-curl -s http://127.0.0.1:8103/messages/will | python3 -m json.tool
+pubsub_curl will -s https://127.0.0.1:8103/messages/will | python3 -m json.tool
 ```
 
 Will should receive the `new_release` event through the distributed Pub/Sub system.
@@ -285,7 +335,7 @@ Will should receive the `new_release` event through the distributed Pub/Sub syst
 Subscribe Will to Jam invitations:
 
 ```bash
-curl -X POST http://127.0.0.1:8102/subscribe \
+pubsub_curl will -X POST https://127.0.0.1:8102/subscribe \
   -H "Content-Type: application/json" \
   -d '{"subscriber_id":"will","topic":"jam/will"}'
 ```
@@ -293,7 +343,7 @@ curl -X POST http://127.0.0.1:8102/subscribe \
 Angela sends a Jam invitation:
 
 ```bash
-curl -X POST http://127.0.0.1:8101/publish \
+pubsub_curl angela -X POST https://127.0.0.1:8101/publish \
   -H "Content-Type: application/json" \
   -d '{
     "topic":"jam/will",
@@ -309,7 +359,7 @@ curl -X POST http://127.0.0.1:8101/publish \
 Retrieve Will's messages:
 
 ```bash
-curl -s http://127.0.0.1:8102/messages/will | python3 -m json.tool
+pubsub_curl will -s https://127.0.0.1:8102/messages/will | python3 -m json.tool
 ```
 
 Will should receive a `jam_invite` event for `jam_001`.
@@ -319,7 +369,7 @@ Will should receive a `jam_invite` event for `jam_001`.
 Will accepts the Jam by subscribing to its session topic:
 
 ```bash
-curl -X POST http://127.0.0.1:8102/subscribe \
+pubsub_curl will -X POST https://127.0.0.1:8102/subscribe \
   -H "Content-Type: application/json" \
   -d '{"subscriber_id":"will","topic":"jam_session/jam_001"}'
 ```
@@ -342,7 +392,7 @@ Member        : will
 Check current activity:
 
 ```bash
-curl -s http://127.0.0.1:8103/activity | python3 -m json.tool
+pubsub_curl will -s https://127.0.0.1:8103/activity | python3 -m json.tool
 ```
 
 Angela and Will should show the same current Jam track and `jam_001` while they are
@@ -353,7 +403,7 @@ active members.
 Will adds a track:
 
 ```bash
-curl -X POST http://127.0.0.1:8102/publish \
+pubsub_curl will -X POST https://127.0.0.1:8102/publish \
   -H "Content-Type: application/json" \
   -d '{
     "topic":"jam_session/jam_001",
@@ -372,7 +422,7 @@ curl -X POST http://127.0.0.1:8102/publish \
 Check User Activity:
 
 ```bash
-curl -s http://127.0.0.1:8103/activity | python3 -m json.tool
+pubsub_curl will -s https://127.0.0.1:8103/activity | python3 -m json.tool
 ```
 
 All active Jam members should show `Dracula` as their current track.
@@ -382,7 +432,7 @@ All active Jam members should show `Dracula` as their current track.
 Will leaves the Jam:
 
 ```bash
-curl -X POST http://127.0.0.1:8102/unsubscribe \
+pubsub_curl will -X POST https://127.0.0.1:8102/unsubscribe \
   -H "Content-Type: application/json" \
   -d '{"subscriber_id":"will","topic":"jam_session/jam_001"}'
 ```
@@ -404,7 +454,7 @@ Member        : will
 Check activity again:
 
 ```bash
-curl -s http://127.0.0.1:8103/activity | python3 -m json.tool
+pubsub_curl will -s https://127.0.0.1:8103/activity | python3 -m json.tool
 ```
 
 Will keeps the last played track but is no longer associated with the Jam. If Will
@@ -429,7 +479,7 @@ For local Python brokers, press Ctrl+C in Broker B's terminal.
 After the timeout, check Broker A:
 
 ```bash
-curl http://127.0.0.1:8101/health
+pubsub_curl benchmark https://127.0.0.1:8101/health
 ```
 
 Broker B should be reported unavailable while C remains leader.
@@ -438,7 +488,7 @@ To verify the remaining brokers still deliver publications, subscribe Will throu
 Broker C:
 
 ```bash
-curl -X POST http://127.0.0.1:8103/subscribe \
+pubsub_curl will -X POST https://127.0.0.1:8103/subscribe \
   -H "Content-Type: application/json" \
   -d '{"subscriber_id":"will","topic":"activity/angela"}'
 ```
@@ -446,7 +496,7 @@ curl -X POST http://127.0.0.1:8103/subscribe \
 Publish through Broker A:
 
 ```bash
-curl -X POST http://127.0.0.1:8101/publish \
+pubsub_curl angela -X POST https://127.0.0.1:8101/publish \
   -H "Content-Type: application/json" \
   -d '{
     "topic":"activity/angela",
@@ -463,7 +513,7 @@ curl -X POST http://127.0.0.1:8101/publish \
 Retrieve the publication through Broker C:
 
 ```bash
-curl -s http://127.0.0.1:8103/messages/will | python3 -m json.tool
+pubsub_curl will -s https://127.0.0.1:8103/messages/will | python3 -m json.tool
 ```
 
 The remaining brokers should continue to propagate and deliver the publication.
@@ -488,8 +538,8 @@ reported alive, then press Ctrl+C in C's terminal.
 After the timeout, check:
 
 ```bash
-curl http://127.0.0.1:8101/health
-curl http://127.0.0.1:8102/health
+pubsub_curl benchmark https://127.0.0.1:8101/health
+pubsub_curl benchmark https://127.0.0.1:8102/health
 ```
 
 C should be reported unavailable and B should become leader.
@@ -508,7 +558,7 @@ To verify the surviving brokers still deliver publications, subscribe Will throu
 Broker B:
 
 ```bash
-curl -X POST http://127.0.0.1:8102/subscribe \
+pubsub_curl will -X POST https://127.0.0.1:8102/subscribe \
   -H "Content-Type: application/json" \
   -d '{"subscriber_id":"will","topic":"activity/angela"}'
 ```
@@ -516,7 +566,7 @@ curl -X POST http://127.0.0.1:8102/subscribe \
 Publish through Broker A:
 
 ```bash
-curl -X POST http://127.0.0.1:8101/publish \
+pubsub_curl angela -X POST https://127.0.0.1:8101/publish \
   -H "Content-Type: application/json" \
   -d '{
     "topic":"activity/angela",
@@ -533,7 +583,7 @@ curl -X POST http://127.0.0.1:8101/publish \
 Retrieve the publication through Broker B:
 
 ```bash
-curl -s http://127.0.0.1:8102/messages/will | python3 -m json.tool
+pubsub_curl will -s https://127.0.0.1:8102/messages/will | python3 -m json.tool
 ```
 
 The remaining brokers should continue accepting publications and subscriptions.
@@ -549,15 +599,15 @@ docker compose start broker-c
 For local Python brokers, run this from the `app` directory:
 
 ```bash
-BROKER_ID=C python3 -m uvicorn main:app --host 127.0.0.1 --port 8103
+BROKER_ID=C python3 serve.py --port 8103
 ```
 
 After heartbeat communication resumes, check:
 
 ```bash
-curl http://127.0.0.1:8101/health
-curl http://127.0.0.1:8102/health
-curl http://127.0.0.1:8103/health
+pubsub_curl benchmark https://127.0.0.1:8101/health
+pubsub_curl benchmark https://127.0.0.1:8102/health
+pubsub_curl benchmark https://127.0.0.1:8103/health
 ```
 
 The other brokers should report C as available again. Because C has the highest
@@ -611,9 +661,8 @@ PYTHONPATH=app python3 -m unittest discover -s tests
 ## Performance Benchmark
 
 For Compose, use the benchmark commands in [Docker Compose Deployment](#docker-compose-deployment).
-Compose disables Uvicorn access logs and defaults to `PRETTY_LOGS: "0"`. If you
-enabled detailed logs for the demo, restore that setting and apply it with
-`docker compose up -d` before benchmarking.
+Compose disables Uvicorn access logs. Set `PRETTY_LOGS: "0"` in `compose.yaml`
+and apply it with `docker compose up -d` before benchmarking.
 
 For local Python performance tests, start the three brokers with detailed
 broker logs and Uvicorn access logs disabled:
@@ -621,22 +670,22 @@ broker logs and Uvicorn access logs disabled:
 **Broker C**
 
 ```bash
-PRETTY_LOGS=0 BROKER_ID=C python3 -m uvicorn main:app \
-  --host 127.0.0.1 --port 8103 --no-access-log
+PRETTY_LOGS=0 BROKER_ID=C python3 serve.py \
+  --port 8103 --no-access-log
 ```
 
 **Broker B**
 
 ```bash
-PRETTY_LOGS=0 BROKER_ID=B python3 -m uvicorn main:app \
-  --host 127.0.0.1 --port 8102 --no-access-log
+PRETTY_LOGS=0 BROKER_ID=B python3 serve.py \
+  --port 8102 --no-access-log
 ```
 
 **Broker A**
 
 ```bash
-PRETTY_LOGS=0 BROKER_ID=A python3 -m uvicorn main:app \
-  --host 127.0.0.1 --port 8101 --no-access-log
+PRETTY_LOGS=0 BROKER_ID=A python3 serve.py \
+  --port 8101 --no-access-log
 ```
 
 Run the benchmark from the `app` directory:
