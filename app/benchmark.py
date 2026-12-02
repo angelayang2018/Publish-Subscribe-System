@@ -3,6 +3,7 @@ import statistics
 import sys
 import time
 import math
+import os
 import urllib.request
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -15,11 +16,15 @@ BROKER_PORTS = {
 }
 
 MESSAGE_TIMEOUT = 2.0
+API_KEY = os.environ.get("PUBSUB_API_KEY", "")
 
 
 def request_json(method, url, data=None):
 
     headers = {}
+
+    if API_KEY:
+        headers["X-API-Key"] = API_KEY
 
     if data is not None:
         body = json.dumps(data).encode()
@@ -45,6 +50,28 @@ def request_json(method, url, data=None):
             return None
 
         return json.loads(body)
+
+
+# Restores Angela's activity after benchmark traffic changes it.
+def restore_activity(publish_url, activity):
+
+    if activity is None:
+        return
+
+    request_json(
+        "POST",
+        publish_url,
+        {
+            "topic": "activity/angela",
+            "message": {
+                "event_type": "track_started",
+                "track_name": activity["track_name"],
+                "artist": activity["artist"],
+                "album": activity.get("album")
+            },
+            "origin": "angela"
+        }
+    )
 
 # Concurrent mode measures publish request latency while multiple clients run in parallel.
 def run_concurrent_benchmark(
@@ -224,6 +251,18 @@ def main():
 
     messages_url = f"http://127.0.0.1:{subscriber_port}/messages/will"
 
+    activity_url = f"http://127.0.0.1:{publisher_port}/activity"
+    previous_activity = None
+
+    for activity in request_json("GET", activity_url).get("activity", []):
+        if activity["user_id"] == "angela":
+            previous_activity = activity
+            break
+
+    if previous_activity and previous_activity.get("jam_id"):
+        print("Benchmark cannot run while Angela is in an active Jam.")
+        return
+
     print("-" * 60)
     print("\n--------PUBLISH/SUBSCRIBE PERFORMANCE BENCHMARK--------\n")
     print("-" * 60)
@@ -257,6 +296,7 @@ def main():
             messages_url
         )
 
+        restore_activity(publish_url, previous_activity)
         return
 
     # Sequential mode measures end-to-end publish to delivery latency
@@ -398,6 +438,8 @@ def main():
         f"Maximum       : {maximum_latency:.2f} ms"
     )
     print(" -" * 30)
+
+    restore_activity(publish_url, previous_activity)
 
 
 if __name__ == "__main__":

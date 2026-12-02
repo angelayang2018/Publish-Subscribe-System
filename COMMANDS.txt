@@ -1,0 +1,183 @@
+Distributed Publish/Subscribe System for Spotify-Style Activity
+User Command Reference
+William Wenger and Angela Yang
+
+ACCOUNT COMMANDS
+--------------------------------------------------
+SIGN UP
+    Creates a new user or artist account.
+
+LOGIN
+    Logs into an existing account using password and simulated 2FA.
+
+LOGOUT
+    Logs out of the current account.
+
+HELP
+    Displays the available client commands.
+
+EXIT
+    Closes the command-line client.
+
+
+MUSIC COMMANDS
+--------------------------------------------------
+PLAY <track>
+    Plays a track and updates the user's current activity.
+
+PLAY <playlist>
+    Plays a playlist.
+
+PLAY <playlist> SHUFFLE
+    Plays a playlist in shuffled order.
+
+
+PLAYLIST COMMANDS
+--------------------------------------------------
+ADD <track> <playlist>
+    Adds one track to a playlist owned by the current user.
+
+ADD <album> <playlist>
+    Adds all tracks from an album to a playlist.
+
+REMOVE <track> <playlist>
+    Removes one track from a playlist owned by the current user.
+
+SAVE <playlist>
+    Saves another user's playlist to the current user's saved playlists.
+
+PLAYLISTS
+    Displays available playlists.
+
+MY PLAYLISTS
+    Displays playlists owned by the current user.
+
+PLAYLISTS <username>
+    Displays playlists owned by another user.
+
+PLAYLIST <playlist>
+    Displays the tracks in a playlist.
+
+DELETE <playlist>
+    Deletes a playlist owned by the current user.
+
+REMOVE <playlist>
+    Removes a playlist from the current user's saved playlists.
+
+
+ALBUM COMMANDS
+--------------------------------------------------
+SAVE <album>
+    Saves an album to the current user's saved albums.
+
+ALBUMS
+    Displays the current user's saved albums.
+
+ALBUM <album>
+    Displays the tracks in an album.
+
+ALBUM <track>
+    Displays the album containing a track.
+
+
+SOCIAL COMMANDS
+--------------------------------------------------
+FOLLOW <username>
+    Follows another user.
+
+UNFOLLOW <username>
+    Stops following another user.
+
+FOLLOWERS
+    Displays users following the current user.
+
+FOLLOWING
+    Displays users followed by the current user.
+
+FEED
+    Displays the latest listening activity from followed users.
+
+
+ARTIST LOOKUP COMMANDS
+--------------------------------------------------
+BIO <artist>
+    Displays an artist's biography.
+
+TRACKS <artist>
+    Displays tracks published by an artist.
+
+ALBUMS <artist>
+    Displays albums published by an artist.
+
+
+JAM COMMANDS
+--------------------------------------------------
+INVITE <username> <jam>
+    Creates or uses the named Jam and invites a user.
+
+INVITE <username>
+    Invites a user to the current Jam.
+
+CURRENT JAMS
+    Displays available Jam invitations or current Jam information.
+
+JOIN <jam>
+    Joins an invited Jam.
+
+LEAVE
+    Leaves the current Jam.
+
+END
+    Ends the current Jam. Host only.
+
+KICK <username>
+    Removes a member from the current Jam. Host only.
+
+While a user is inside an active Jam, PLAY <track> changes the current track for
+all active Jam members instead of publishing independent personal activity.
+
+
+ARTIST ACCOUNT COMMANDS
+--------------------------------------------------
+BIO
+    Displays the logged-in artist's biography.
+
+UPDATE BIO
+    Updates the logged-in artist's biography.
+
+PUBLISH <track>
+    Publishes a new track.
+
+PUBLISH <album>
+    Publishes a new album and prompts for its tracks. Albums support up to
+    30 tracks.
+
+ADD <track> <album>
+    Adds a track to the end of an album owned by the artist.
+
+ADD <track> <album> <track number>
+    Inserts a track at a specific position in an album.
+
+DELETE <track>
+    Deletes a track published by the artist.
+
+DELETE <track> <album>
+    Removes a track from one album without deleting the track globally.
+
+DELETE <album>
+    Deletes an album without deleting its tracks.
+
+Artist accounts can also use the regular music, playlist, social, and Jam
+commands.
+
+
+AUTHENTICATION TERMINAL
+--------------------------------------------------
+ACCEPT
+    Approves a pending signup or login request.
+
+DECLINE
+    Rejects a pending signup or login request.
+
+After an accepted login request, the authentication terminal displays a random
+six-character 2FA code. Enter that code in the normal client to finish login.

@@ -61,12 +61,6 @@ class Publication(BaseModel):
     origin: str
     lamport_timestamp: int
     
-class BrokerInfo(BaseModel):
-    broker_id: str
-    host: str
-    http_port: int
-    peer_port: int
-    priority: int
 
 # Subscription associates one user with a Pub/Sub topic
 class Subscription(BaseModel):
