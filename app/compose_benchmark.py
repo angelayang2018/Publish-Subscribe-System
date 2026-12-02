@@ -10,17 +10,18 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
+from server_config import host_urls
 from tls import https_context
 
 
 TLS_CONTEXT = https_context()
+BROKER_URLS = host_urls("https")
 
 def request(broker, path, body=None):
-    port = os.environ.get(f"PUBSUB_{broker}_PORT", str(8101 + "ABC".index(broker)))
     headers = {"X-API-Key": os.environ["PUBSUB_API_KEY"], "Content-Type": "application/json"}
     data = None if body is None else json.dumps(body).encode()
     with urlopen(
-        Request(f"https://127.0.0.1:{port}/{path}", data=data, headers=headers),
+        Request(f"{BROKER_URLS[broker]}/{path}", data=data, headers=headers),
         timeout=5, context=TLS_CONTEXT
     ) as response:
         return json.load(response)

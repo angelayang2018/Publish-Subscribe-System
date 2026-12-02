@@ -1,5 +1,0 @@
-{
-    "A": {"host": "broker-a", "bind_host": "0.0.0.0", "http_port": 8000, "peer_port": 9000, "priority": 1},
-    "B": {"host": "broker-b", "bind_host": "0.0.0.0", "http_port": 8000, "peer_port": 9000, "priority": 2},
-    "C": {"host": "broker-c", "bind_host": "0.0.0.0", "http_port": 8000, "peer_port": 9000, "priority": 3}
-}

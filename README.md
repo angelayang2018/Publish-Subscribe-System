@@ -10,7 +10,6 @@ Publish-Subscribe-System/
     Dockerfile
     compose.yaml
     requirements.txt
-    servers.compose.json
     scripts/generate_tls.py
     COMMANDS.txt
     servers.json
@@ -20,6 +19,7 @@ Publish-Subscribe-System/
         models.py
         broker.py
         broker_store.py
+        server_config.py
         tls.py
         database.py
         accounts.py
@@ -56,6 +56,12 @@ Compose runs three containers on a private bridge network. The host's HTTPS port
 are 8101, 8102, and 8103, bound to loopback. The CLI and both benchmarks verify
 HTTPS using the configured CA. The CLI can run from the project root with
 `python3 app/client.py`.
+
+`servers.json` contains both address profiles. The Docker image selects
+`compose` via `PUBSUB_NETWORK`. Native brokers, the host CLI, and the benchmarks
+use the `native` address settings. To override a published host port, set
+`PUBSUB_A_PORT`, `PUBSUB_B_PORT`, or `PUBSUB_C_PORT` before launching Compose
+and use the same value in the client or benchmark shell.
 
 Broker traffic uses mutual TLS on the Compose network. The dialing broker verifies
 the destination's DNS identity, and the receiver checks that the sender field

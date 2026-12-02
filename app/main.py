@@ -1,6 +1,4 @@
-import json
 import os
-from pathlib import Path
 
 from fastapi import FastAPI, Header
 
@@ -8,16 +6,12 @@ from broker import Broker
 from models import PublishRequest, Subscription
 from accounts import router as account_router, configure_service, require_api_key
 from commands import Application, router as command_router
+from server_config import load_servers
 
 # FastAPI provides the client-facing HTTP interface for one broker process
 app = FastAPI()
 
-config_path = Path(os.environ.get(
-    "PUBSUB_CONFIG", Path(__file__).resolve().parent.parent / "servers.json"
-))
-
-with open(config_path, "r") as file:
-    config = json.load(file)
+config = load_servers(os.environ.get("PUBSUB_NETWORK", "native"))
 
 broker_id = os.environ.get(
     "BROKER_ID",

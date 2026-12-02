@@ -1,24 +1,21 @@
 {
     "A": {
-        "host": "127.0.0.1",
         "tls_name": "broker-a",
-        "http_port": 8101,
-        "peer_port": 9101,
-        "priority": 1
+        "priority": 1,
+        "native": {"host": "127.0.0.1", "http_port": 8101, "peer_port": 9101},
+        "compose": {"host": "broker-a", "bind_host": "0.0.0.0", "http_port": 8000, "peer_port": 9000}
     },
     "B": {
-        "host": "127.0.0.1",
         "tls_name": "broker-b",
-        "http_port": 8102,
-        "peer_port": 9102,
-        "priority": 2
+        "priority": 2,
+        "native": {"host": "127.0.0.1", "http_port": 8102, "peer_port": 9102},
+        "compose": {"host": "broker-b", "bind_host": "0.0.0.0", "http_port": 8000, "peer_port": 9000}
     },
     "C": {
-        "host": "127.0.0.1",
         "tls_name": "broker-c",
-        "http_port": 8103,
-        "peer_port": 9103,
-        "priority": 3
+        "priority": 3,
+        "native": {"host": "127.0.0.1", "http_port": 8103, "peer_port": 9103},
+        "compose": {"host": "broker-c", "bind_host": "0.0.0.0", "http_port": 8000, "peer_port": 9000}
     }
 }
 

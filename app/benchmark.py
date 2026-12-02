@@ -8,18 +8,14 @@ import urllib.request
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from server_config import host_urls
 from tls import http_scheme, https_context
-
-# Local HTTP ports used by the three broker processes.
-BROKER_PORTS = {
-    broker: int(os.environ.get(f"PUBSUB_{broker}_PORT", 8101 + index))
-    for index, broker in enumerate("ABC")
-}
 
 MESSAGE_TIMEOUT = 2.0
 API_KEY = os.environ.get("PUBSUB_API_KEY", "")
 HTTP_SCHEME = http_scheme()
 TLS_CONTEXT = https_context() if HTTP_SCHEME == "https" else None
+BROKER_URLS = host_urls(HTTP_SCHEME)
 
 
 def request_json(method, url, data=None):
@@ -246,16 +242,16 @@ def main():
         else 1
     )
 
-    publisher_port = BROKER_PORTS[publisher_broker]
-    subscriber_port = BROKER_PORTS[subscriber_broker]
+    publisher_url = BROKER_URLS[publisher_broker]
+    subscriber_url = BROKER_URLS[subscriber_broker]
 
-    publish_url = f"{HTTP_SCHEME}://127.0.0.1:{publisher_port}/publish"
+    publish_url = f"{publisher_url}/publish"
 
-    subscribe_url = f"{HTTP_SCHEME}://127.0.0.1:{subscriber_port}/subscribe"
+    subscribe_url = f"{subscriber_url}/subscribe"
 
-    messages_url = f"{HTTP_SCHEME}://127.0.0.1:{subscriber_port}/messages/will"
+    messages_url = f"{subscriber_url}/messages/will"
 
-    activity_url = f"{HTTP_SCHEME}://127.0.0.1:{publisher_port}/activity"
+    activity_url = f"{publisher_url}/activity"
     previous_activity = None
 
     for activity in request_json("GET", activity_url).get("activity", []):

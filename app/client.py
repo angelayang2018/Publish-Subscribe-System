@@ -8,22 +8,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from pathlib import Path
 
+from server_config import host_urls
 from tls import http_scheme, https_context
 
 
 class BrokerClient:
     def __init__(self, preferred_broker = None):
-        config_path = (
-            Path(__file__).resolve().parent.parent
-            / "servers.json"
-        )
-
-        with open(config_path, "r") as file:
-            config = json.load(file)
-
-        broker_ids = list(config.keys())
+        scheme = http_scheme()
+        urls = host_urls(scheme)
+        broker_ids = list(urls)
 
         if preferred_broker:
             preferred_broker = preferred_broker.upper()
@@ -31,16 +25,8 @@ class BrokerClient:
                 broker_ids.remove(preferred_broker)
                 broker_ids.insert(0, preferred_broker)
 
-        scheme = http_scheme()
         self.tls_context = https_context() if scheme == "https" else None
-        self.brokers = [
-            (
-                broker_id,
-                f"{scheme}://{config[broker_id]['host']}:"
-                f"{os.environ.get(f'PUBSUB_{broker_id}_PORT', config[broker_id]['http_port'])}"
-            )
-            for broker_id in broker_ids
-        ]
+        self.brokers = [(broker_id, urls[broker_id]) for broker_id in broker_ids]
 
         self.active_broker = self.brokers[0][0]
         self.api_key = os.environ.get("PUBSUB_API_KEY", "")
