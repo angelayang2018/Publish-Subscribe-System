@@ -628,12 +628,20 @@ SQLite. Compose gives each broker a separate named volume at `/var/lib/pubsub`.
 them. Local Python brokers use `~/.pubsub` by default. Set `BROKER_DATA_DIR` to
 use a different directory.
 
-Gossip forwards new publications immediately. In parallel, brokers periodically
-ask every configured peer for missing publications. Each request advertises the
-highest consecutive sequence stored for each origin broker. Peers send up to
-64 publications per origin per response, and subsequent rounds catch up the
-rest. The original message ID prevents a replay from creating another inbox
-entry. Each broker assigns sequence numbers using its own SQLite log.
+Each broker sends heartbeats to a bounded ring of neighbors. By default it
+contacts up to two brokers in each direction in sorted broker-ID order. The
+three-broker demo therefore still shows two neighbors per broker. With more
+than five brokers, each broker still contacts at most four. Heartbeats relay
+fresh liveness records and exact topic-interest summaries across the ring.
+`/health` shows the direct set under `heartbeat_neighbors`.
+
+Gossip uses the topic summaries to skip brokers with no matching subscription
+for ordinary publications such as new releases. Listening and Jam events still
+reach brokers for their shared `/activity` state. Each broker also rotates through
+reachable publication origins for catch-up. Origins scan at most 64 retained
+log entries per response and send only matching topics and activity events.
+The receiver records its scan position and retries an entry if its inbox ran
+out of capacity. The original message ID still deduplicates gossip and replay.
 
 To verify recovery, subscribe a test subscriber to a topic on C. Stop C with
 `docker compose stop broker-c`, publish to that topic on A, then bring C back
@@ -647,10 +655,38 @@ The broker offers **at-least-once delivery** for messages that reach a subscribe
 durable inbox. Readers can see a message multiple times, so clients should
 deduplicate by `message_id` and acknowledge only after processing succeeds.
 Unsubscribing stops future matches and leaves already queued messages pending.
-Subscriptions are matched when a broker first processes a publication, including
-during catch-up. A successful publish commits one local copy before gossip, so
-recovery depends on a broker retaining the publication. The log currently has no
-automatic retention limit.
+Catch-up uses the subscriptions active when the receiving broker requests and
+applies the batch. It does not rewind the scan position when a client later
+subscribes to a topic. Replay needs the publishing broker to be reachable with
+its original volume intact. A successful publish commits one local copy.
+
+### Capacity and catch-up window
+
+These Compose settings are also environment variables for local Python startup.
+
+| Setting | Default | Behavior |
+|---|---:|---|
+| `BROKER_NEIGHBOR_RADIUS` | 2 | Direct heartbeat neighbors on each side of the ring |
+| `BROKER_INBOX_LIMIT` | 1,000 | Pending deliveries per subscriber |
+| `BROKER_QUEUE_LIMIT` | 20,000 | Pending deliveries across one broker |
+| `BROKER_LOG_LIMIT` | 50,000 | Retained publications across one broker |
+| `BROKER_RETENTION_SECONDS` | 86,400 | Catch-up window, measured from publication time |
+
+A disconnected broker can catch up within 24 hours by default, provided the
+origin is reachable and the receiving broker makes room before the publications
+expire. Already queued deliveries remain pending until acknowledgment, even
+after their publication log entries expire. Broker clocks should be synchronized.
+
+If an inbox or the log is full on the accepting broker, the API returns
+`503 Service Unavailable` with `Retry-After: 2`. Acknowledgments free inbox
+capacity. Log expiry frees log capacity. If only the remote broker is full, A
+can still accept the publish locally, and the remote broker will retry from
+its saved catch-up position. Publications over 16 KiB return HTTP 413.
+
+For a larger cluster, add IDs and peer ports to `servers.json`, provision their
+certificates with the security setup script, and configure each Compose
+service and its peer hostnames. Heartbeat fanout stays bounded as the configured
+membership grows. Heartbeat messages still carry relayed summaries.
 
 Run the recovery regression tests from the repository root:
 

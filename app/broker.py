@@ -1,6 +1,5 @@
 import json
 import socket
-import ssl
 import threading
 import uuid
 
@@ -9,15 +8,28 @@ import random
 
 import os
 from contextlib import contextmanager
+from math import inf, isfinite, nextafter
 from pathlib import Path
 
-from storage import BrokerStorage
+from storage import BrokerStorage, CapacityExceeded, PayloadTooLarge
+from topology import PeerTopology
 from security import peer_contexts, peer_name
 
 from models import (
     Publication, PublishRequest, Subscription,
     TrackStartedEvent, JamMemberJoinedEvent, JamMemberLeftEvent
 )
+
+def positive_setting(name, default):
+    value = int(os.environ.get(name, default))
+    if value < 1:
+        raise ValueError(f"{name} must be positive")
+    return value
+
+
+def needs_activity_projection(publication):
+    return publication.message.event_type != "new_release"
+
 
 class Broker:
     def __init__(self, broker_id: str, config: dict):
@@ -30,7 +42,13 @@ class Broker:
         self.priority = config[broker_id]["priority"]
 
         data_dir = Path(os.environ.get("BROKER_DATA_DIR", Path.home() / ".pubsub"))
-        self.storage = BrokerStorage(data_dir / f"broker-{broker_id}.sqlite3")
+        self.storage = BrokerStorage(
+            data_dir / f"broker-{broker_id}.sqlite3",
+            inbox_limit=positive_setting("BROKER_INBOX_LIMIT", 1000),
+            queue_limit=positive_setting("BROKER_QUEUE_LIMIT", 20000),
+            log_limit=positive_setting("BROKER_LOG_LIMIT", 50000),
+            retention=positive_setting("BROKER_RETENTION_SECONDS", 86400),
+        )
 
         # Lamport clock orderrs local and received distributed events
         self.logical_clock = 0
@@ -38,18 +56,11 @@ class Broker:
         # Gossip forwards each publication to one peer at a time
         self.gossip_fanout = 1
 
-        # Heartbeats track peer availability for failure detection
-        self.peer_status = {}
-
-        for peer_id in self.config:
-            if peer_id != self.broker_id:
-                self.peer_status[peer_id] = {
-                    "alive": True,
-                    "last_heartbeat": time.time()
-                }
-
         self.heartbeat_interval = 2
-        self.heartbeat_timeout = 6
+        self.topology = PeerTopology(
+            broker_id, config, positive_setting("BROKER_NEIGHBOR_RADIUS", 2), self.heartbeat_interval
+        )
+        self.peer_status = self.topology.status
 
         # Bull election state tracks the higher-priority available broker
         self.leader_id = None
@@ -71,10 +82,23 @@ class Broker:
             os.environ.get("PRETTY_LOGS", "1") == "1"
         )
 
-        with self.storage.lock:
+        with self.storage.transaction():
             self.restore_activity()
+            clock = self.storage.state("publication_clock")
+            if clock is not None:
+                self.update_clock(int(clock))
+            self.storage.prune(self.broker_id)
 
     def restore_activity(self):
+        snapshot = self.storage.state("activity")
+        if snapshot is not None:
+            activity = json.loads(snapshot)
+            self.current_activity = activity["current_activity"]
+            self.jam_hosts = activity["jam_hosts"]
+            self.jam_members = {jam: set(members) for jam, members in activity["jam_members"].items()}
+            self.jam_current_track = activity["jam_current_track"]
+            self.update_clock(activity["logical_clock"])
+            return
         self.current_activity = {}
         self.jam_hosts = {}
         self.jam_members = {}
@@ -82,6 +106,16 @@ class Broker:
         for publication in self.storage.history():
             self.logical_clock = max(self.logical_clock, publication.lamport_timestamp)
             self.process_application_event(publication, restoring=True)
+        self.save_activity()
+
+    def save_activity(self):
+        self.storage.save_state("activity", json.dumps({
+            "current_activity": self.current_activity,
+            "jam_hosts": self.jam_hosts,
+            "jam_members": {jam: sorted(members) for jam, members in self.jam_members.items()},
+            "jam_current_track": self.jam_current_track,
+            "logical_clock": self.logical_clock,
+        }))
 
     @contextmanager
     def publication_transaction(self):
@@ -134,18 +168,23 @@ class Broker:
         return publication
 
     def record_local(self, request):
+        self.storage.prune(self.broker_id)
         publication = Publication(
             **request.model_dump(),
             message_id=str(uuid.uuid4()),
             lamport_timestamp=self.increment_clock(),
             origin_broker=self.broker_id,
             origin_sequence=self.storage.next_sequence(self.broker_id),
+            created_at=max(time.time(), nextafter(self.storage.retention_cutoff(), inf)),
         )
         if request.message.event_type == "jam_invite":
             self.storage.subscribe(f"jam_session/{request.message.jam_id}", request.message.host)
-        self.storage.accept(publication)
-        self.process_application_event(publication)
+        self.storage.accept(publication, local=True)
+        self.storage.save_state("publication_clock", str(publication.lamport_timestamp))
         self.deliver_local(publication)
+        if needs_activity_projection(publication):
+            self.process_application_event(publication)
+            self.save_activity()
         return publication
 
     def accept_remote(self, publication, timestamp):
@@ -153,8 +192,11 @@ class Broker:
             if not self.storage.accept(publication):
                 return None
             receive_timestamp = self.update_clock(max(timestamp, publication.lamport_timestamp))
-            self.process_application_event(publication)
+            self.storage.save_state("publication_clock", str(receive_timestamp))
             self.deliver_local(publication)
+            if needs_activity_projection(publication):
+                self.process_application_event(publication)
+                self.save_activity()
             return receive_timestamp
 
     def get_messages(self, subscriber_id: str):
@@ -406,6 +448,8 @@ class Broker:
             if not status["alive"]:
                 continue
 
+            if not needs_activity_projection(publication) and not self.topology.interested(peer_id, publication.topic):
+                continue
             available_peers.append(peer_id)
 
         if not available_peers:
@@ -556,7 +600,7 @@ class Broker:
                             if message.get("type") == "COORDINATOR" and message.get("leader") != sender:
                                 return
                             self.handle_peer_message(message)
-        except (ssl.SSLError, OSError, ValueError):
+        except (OSError, ValueError, PayloadTooLarge):
             self.pretty_log("PEER CONNECTION REJECTED", {"Transport": "mTLS"})
 
     # Processes publications, heartbeats, election messages, and coordinator announcements
@@ -580,7 +624,11 @@ class Broker:
             if not self.valid_origin(publication):
                 return
 
-            receive_timestamp = self.accept_remote(publication, message["lamport_timestamp"])
+            try:
+                receive_timestamp = self.accept_remote(publication, message["lamport_timestamp"])
+            except CapacityExceeded:
+                # The origin keeps its copy for a later catch-up attempt.
+                return
             if receive_timestamp is None:
 
                 self.pretty_log(
@@ -648,37 +696,9 @@ class Broker:
             self.receive_sync(message)
 
         elif message_type == "HEARTBEAT":
-
-            sender = message.get("sender")
-
-            if sender is None:
-                print(
-                    f"[{self.broker_id}] "
-                    f"Invalid HEARTBEAT message: {message}"
-                )
-                return
-
             self.update_clock(message["lamport_timestamp"])
-
-            if sender not in self.peer_status:
-                return
-
-            # --Only for Debugging--
-            # print(f"DEBUG peer_status = {self.peer_status}")
-            # print(f"DEBUG sender = {sender}")
-
-            was_alive = self.peer_status[sender]["alive"]
-
-            self.peer_status[sender]["alive"] = True
-            self.peer_status[sender]["last_heartbeat"] = time.time()
-
-            if not was_alive:
-                self.pretty_log(
-                    "BROKER RECOVERED",
-                    {
-                        "Broker": sender
-                    }
-                )
+            for peer in self.topology.receive(message.get("sender"), message.get("records")):
+                self.pretty_log("BROKER RECOVERED", {"Broker": peer})
 
         elif message_type == "ELECTION":
 
@@ -784,55 +804,91 @@ class Broker:
             publication.origin_broker in self.config
             and publication.origin_sequence is not None
             and 0 < publication.origin_sequence <= 2**63 - 1
+            and publication.created_at is not None and isfinite(publication.created_at)
         )
 
     def start_publication_sync(self):
         threading.Thread(target=self.sync_publications, daemon=True).start()
 
     def sync_publications(self):
+        origins = list(self.peer_status)
+        batch_size = max(1, len(self.topology.neighbors))
+        offset = 0
         while True:
-            with self.storage.lock:
-                watermarks = self.storage.watermarks()
-            for peer_id in self.peer_status:
-                self.send_peer_message(peer_id, {
-                    "type": "SYNC_REQUEST",
-                    "sender": self.broker_id,
-                    "watermarks": watermarks,
-                })
+            with self.storage.transaction():
+                self.storage.prune(self.broker_id)
+                topics = self.storage.interested_topics()
+                selected = (origins + origins)[offset:offset + batch_size]
+                cursors = {peer: self.storage.cursor(peer) for peer in selected}
+            for peer_id, cursor in cursors.items():
+                self.request_sync(peer_id, cursor, topics)
+            if origins:
+                offset = (offset + batch_size) % len(origins)
             time.sleep(2)
+
+    def request_sync(self, peer_id, cursor, topics):
+        self.send_peer_message(peer_id, {
+            "type": "SYNC_REQUEST", "sender": self.broker_id,
+            "after": cursor, "topics": topics,
+        })
 
     def reply_to_sync(self, message):
         sender = message.get("sender")
-        if sender not in self.peer_status:
+        after = message.get("after")
+        topics = message.get("topics")
+        if (sender not in self.peer_status or type(after) is not int or not 0 <= after <= 2**63 - 1
+                or not isinstance(topics, list) or not all(isinstance(topic, str) for topic in topics)):
             return
-        remote = message.get("watermarks", {})
-        if not isinstance(remote, dict) or any(
-            type(sequence) is not int or not 0 <= sequence <= 2**63 - 1
-            for sequence in remote.values()
-        ):
-            return
+        interested = set(topics)
         with self.storage.lock:
-            publications = [json.loads(payload) for (payload,) in self.storage.missing_for(remote, limit=64)]
-        if publications:
+            through, batch = self.storage.scan(self.broker_id, after, limit=64)
+            more = through < self.storage.latest_sequence(self.broker_id)
+        if through > after:
             self.send_peer_message(sender, {
-                "type": "SYNC_PUBLICATIONS",
-                "sender": self.broker_id,
-                "lamport_timestamp": self.increment_clock(),
-                "publications": publications,
+                "type": "SYNC_PUBLICATIONS", "sender": self.broker_id,
+                "lamport_timestamp": self.increment_clock(), "after": after, "through": through,
+                "topics": topics, "more": more,
+                "publications": [
+                    publication.model_dump() for publication in batch
+                    if needs_activity_projection(publication) or publication.topic in interested
+                ],
             })
 
     def receive_sync(self, message):
         sender = message.get("sender")
-        if sender not in self.peer_status:
+        after = message.get("after")
+        through = message.get("through")
+        if (sender not in self.peer_status or type(after) is not int or type(through) is not int
+                or not 0 <= after < through <= 2**63 - 1):
             return
+        batch = [Publication.model_validate(data) for data in message["publications"]]
+        previous = after
+        for publication in batch:
+            if (publication.origin_broker != sender or not self.valid_origin(publication)
+                    or not previous < publication.origin_sequence <= through):
+                return
+            previous = publication.origin_sequence
         count = 0
-        for data in message["publications"]:
-            publication = Publication.model_validate(data)
-            if self.valid_origin(publication):
-                if self.accept_remote(publication, message["lamport_timestamp"]) is not None:
-                    count += 1
+        with self.storage.lock:
+            topics = self.storage.interested_topics()
+            if self.storage.cursor(sender) != after or topics != message.get("topics"):
+                return
+            blocked = False
+            for publication in batch:
+                try:
+                    if self.accept_remote(publication, message["lamport_timestamp"]) is not None:
+                        count += 1
+                except CapacityExceeded:
+                    # Leave the blocked sequence eligible for retry when capacity is freed.
+                    through = publication.origin_sequence - 1
+                    blocked = True
+                    break
+            with self.storage.transaction():
+                self.storage.advance_cursor(sender, through)
         if count:
             self.pretty_log("PUBLICATIONS RECOVERED", {"From": sender, "Count": count})
+        if not blocked and message.get("more"):
+            self.request_sync(sender, through, topics)
 
     # Starts heartbeat transmission and peer failure monitoring in separate threads
     def start_heartbeat_monitoring(self):
@@ -852,60 +908,24 @@ class Broker:
 
     # Periodically sends heartbeats to all configured peer brokers
     def send_heartbeats(self):
-
         while True:
-
-            for peer_id in self.peer_status:
-
-                message = {
-                    "type": "HEARTBEAT",
-                    "sender": self.broker_id,
-                    "lamport_timestamp": self.increment_clock()
-                }
-
-                self.send_peer_message(
-                    peer_id,
-                    message
-                )
-
+            with self.storage.lock:
+                records = self.topology.heartbeat(self.storage.interested_topics())
+            for peer_id in self.topology.neighbors:
+                self.send_peer_message(peer_id, {
+                    "type": "HEARTBEAT", "sender": self.broker_id,
+                    "lamport_timestamp": self.increment_clock(), "records": records,
+                })
             time.sleep(self.heartbeat_interval)
 
-    # Detects failed brokers when heartbeats exceed the timeout
     def monitor_peers(self):
-
         while True:
-
-            current_time = time.time()
-
-            for peer_id, status in self.peer_status.items():
-
-                elapsed = current_time - status["last_heartbeat"]
-
-                if (elapsed > self.heartbeat_timeout and status["alive"]):
-                    
-                    status["alive"] = False
-
-                    self.pretty_log(
-                        "BROKER FAILURE DETECTED",
-                        {
-                            "Broker": peer_id,
-                            "Timeout": f"{elapsed:.1f} seconds"
-                        }
-                    )
-
-                    if peer_id == self.leader_id:
-                        self.pretty_log(
-                            "LEADER FAILURE DETECTED",
-                            {
-                                "Leader": peer_id,
-                                "Action": "Starting election"
-                            }
-                        )
-
-                        self.leader_id = None
-
-                        self.trigger_election()
-
+            for peer_id, elapsed in self.topology.expire():
+                self.pretty_log("BROKER FAILURE DETECTED", {"Broker": peer_id, "Timeout": f"{elapsed:.1f} seconds"})
+                if peer_id == self.leader_id:
+                    self.pretty_log("LEADER FAILURE DETECTED", {"Leader": peer_id, "Action": "Starting election"})
+                    self.leader_id = None
+                    self.trigger_election()
             time.sleep(1)
 
     # Starts a Bully election in a separate thread

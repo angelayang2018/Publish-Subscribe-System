@@ -4,10 +4,12 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Response
+from fastapi.responses import JSONResponse
 
 from broker import Broker
 from models import Acknowledgment, PublishRequest, Subscription
 from security import Client, ClientAccess, require_access, topic_allowed
+from storage import CapacityExceeded, PayloadTooLarge
 
 # FastAPI provides the client-facing HTTP interface for one broker process
 access = ClientAccess()
@@ -34,6 +36,16 @@ broker = Broker(
     broker_id, 
     config
 )
+
+@app.exception_handler(CapacityExceeded)
+async def capacity_exceeded(_request, error):
+    return JSONResponse(status_code=503, content={"detail": str(error)}, headers={"Retry-After": "2"})
+
+
+@app.exception_handler(PayloadTooLarge)
+async def payload_too_large(_request, error):
+    return JSONResponse(status_code=413, content={"detail": str(error)})
+
 
 # Starts peer TCP communication, heartbeat monitoring, and leader election.
 @app.on_event("startup")
@@ -63,7 +75,8 @@ def health():
         "peer_port": broker.peer_port,
         "logical_clock": broker.logical_clock,
         "leader": broker.leader_id,
-        "peers": peers
+        "peers": peers,
+        "heartbeat_neighbors": list(broker.topology.neighbors),
     }
 
 @app.get("/metrics/peer")

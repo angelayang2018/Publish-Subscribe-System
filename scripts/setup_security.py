@@ -71,9 +71,15 @@ def main():
     if not all(re.fullmatch(r"[a-zA-Z0-9_-]+", identity) for identity in policies):
         raise ValueError("Client identities may contain letters, digits, hyphens, and underscores")
 
+    with (ROOT / "servers.json").open() as file:
+        brokers = list(json.load(file))
+    if (not all(re.fullmatch(r"[a-zA-Z0-9_-]+", broker) for broker in brokers)
+            or len({broker.lower() for broker in brokers}) != len(brokers)):
+        raise ValueError("Broker IDs must be unique ignoring case and safe for hostnames")
+
     client_ca = make_ca("http", renew)
     peer_ca = make_ca("peer", renew)
-    for broker in "ABC":
+    for broker in brokers:
         directory = DEST / f"broker-{broker.lower()}"
         directory.mkdir(exist_ok=True)
         peer_name = directory.name

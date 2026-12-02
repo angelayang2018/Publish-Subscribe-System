@@ -62,6 +62,7 @@ class Publication(BaseModel):
     lamport_timestamp: int
     origin_broker: str | None = None
     origin_sequence: int | None = None
+    created_at: float | None = None
     
 class BrokerInfo(BaseModel):
     broker_id: str
