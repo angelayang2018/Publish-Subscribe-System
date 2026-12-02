@@ -7,6 +7,10 @@ import time
 import random
 
 import os
+from contextlib import contextmanager
+from pathlib import Path
+
+from storage import BrokerStorage
 
 from models import (
     Publication, PublishRequest, Subscription,
@@ -23,21 +27,8 @@ class Broker:
         self.peer_port = config[broker_id]["peer_port"]
         self.priority = config[broker_id]["priority"]
 
-        # Local Pub/Sub subscriptions and queued publications
-        self.subscriptions = {}
-
-        self.message_queues = {}
-
-        # Retains each user's last listening activity for followers
-        self.current_activity = {}
-
-        # Replcated Jam session state
-        self.jam_hosts = {}
-        self.jam_members = {}
-        self.jam_current_track = {}
-
-        # Message IDs prevent duplicate processing when gossip returns to a broker
-        self.seen_messages = set()
+        data_dir = Path(os.environ.get("BROKER_DATA_DIR", Path.home() / ".pubsub"))
+        self.storage = BrokerStorage(data_dir / f"broker-{broker_id}.sqlite3")
 
         # Lamport clock orderrs local and received distributed events
         self.logical_clock = 0
@@ -78,155 +69,106 @@ class Broker:
             os.environ.get("PRETTY_LOGS", "1") == "1"
         )
 
-    # Hanldes subscriptions and publishes Jam membership when a user joins a session
+        with self.storage.lock:
+            self.restore_activity()
+
+    def restore_activity(self):
+        self.current_activity = {}
+        self.jam_hosts = {}
+        self.jam_members = {}
+        self.jam_current_track = {}
+        for publication in self.storage.history():
+            self.logical_clock = max(self.logical_clock, publication.lamport_timestamp)
+            self.process_application_event(publication, restoring=True)
+
+    @contextmanager
+    def publication_transaction(self):
+        with self.storage.lock:
+            try:
+                with self.storage.transaction():
+                    yield
+            except Exception:
+                self.restore_activity()
+                raise
+
     def subscribe(self, subscription: Subscription):
-        topic = subscription.topic
-        subscriber_id  = subscription.subscriber_id
+        return self.change_subscription(subscription, removing=False)
 
-        if topic not in self.subscriptions:
-            self.subscriptions[topic] = set()
-
-        already_subscribed = (
-            subscriber_id in self.subscriptions[topic]
-        )
-
-        self.subscriptions[topic].add(subscriber_id)
-
-        if subscriber_id not in self.message_queues:
-            self.message_queues[subscriber_id] = []
-
-        if topic.startswith("jam_session/") and not already_subscribed:
-            jam_id = topic.split("/", 1)[1]
-
-            join_event = JamMemberJoinedEvent(
-                event_type = "jam_member_joined",
-                jam_id = jam_id,
-                member = subscriber_id
-            )
-
-            self.publish(
-                PublishRequest(
-                    topic = f"jam_membership/{jam_id}",
-                    message = join_event,
-                    origin = subscriber_id
-                )
-            )
-
-        return {
-            "status": "ok",
-            "subscriber_id": subscriber_id,
-            "topic": topic
-        }
-
-    # Removes subscriptions and publishes Jam membership changes when a user leaves
     def unsubscribe(self, subscription: Subscription):
+        return self.change_subscription(subscription, removing=True)
+
+    def change_subscription(self, subscription, removing):
         topic = subscription.topic
-        subscriber_id = subscription.subscriber_id
+        subscriber = subscription.subscriber_id
+        publication = None
+        with self.publication_transaction():
+            if removing:
+                if not self.storage.has_topic(topic):
+                    return {"status": "error", "message": "Topic not found"}
+                changed = self.storage.unsubscribe(topic, subscriber)
+                if not changed:
+                    return {"status": "error", "message": "Subscriber is not subscribed to this topic"}
+            else:
+                changed = self.storage.subscribe(topic, subscriber)
 
-        if topic not in self.subscriptions:
-            return {
-                "status": "error",
-                "message": "Topic not found"
-            }
-
-        if subscriber_id not in self.subscriptions[topic]:
-            return {
-                "status": "error",
-                "message": "Subscriber is not subscribed to this topic"
-            }
-
-        self.subscriptions[topic].remove(subscriber_id)
-
-        if topic.startswith("jam_session/"):
-            jam_id = topic.split("/", 1)[1]
-
-            leave_event = JamMemberLeftEvent(
-                event_type = "jam_member_left",
-                jam_id = jam_id,
-                member = subscriber_id
-            )
-
-            self.publish(
-                PublishRequest(
-                    topic = f"jam_membership/{jam_id}",
-                    message = leave_event,
-                    origin = subscriber_id
+            if changed and topic.startswith("jam_session/"):
+                jam_id = topic.split("/", 1)[1]
+                event = (
+                    JamMemberLeftEvent(event_type="jam_member_left", jam_id=jam_id, member=subscriber)
+                    if removing else
+                    JamMemberJoinedEvent(event_type="jam_member_joined", jam_id=jam_id, member=subscriber)
                 )
-            )
+                publication = self.record_local(PublishRequest(
+                    topic=f"jam_membership/{jam_id}", message=event, origin=subscriber
+                ))
+        if publication is not None:
+            self.gossip_publication(publication)
+        return {"status": "ok", "subscriber_id": subscriber, "topic": topic}
 
-        return {
-            "status": "ok",
-            "subscriber_id": subscriber_id,
-            "topic": topic
-        }
-
-    # Creates a publication, assigns a Lamport timestamp, delivers it locally, and starts gossip
     def publish(self, request: PublishRequest):
-
-        if request.message.event_type == "jam_invite":
-
-            jam_id = request.message.jam_id
-            host = request.message.host
-
-            session_topic = f"jam_session/{jam_id}"
-
-            if session_topic not in self.subscriptions:
-                self.subscriptions[session_topic] = set()
-
-            self.subscriptions[session_topic].add(host)
-
-            if host not in self.message_queues:
-                self.message_queues[host] = []
-
-        message_id = str(uuid.uuid4())
-
-        timestamp = self.increment_clock()
-
-        publication = Publication(
-            message_id = message_id,
-            topic = request.topic,
-            message = request.message,
-            origin = request.origin,
-            lamport_timestamp = timestamp
-        )
-
-        self.seen_messages.add(message_id)
-
-        self.process_application_event(publication)
-
-        self.deliver_local(publication)
-
+        with self.publication_transaction():
+            publication = self.record_local(request)
         self.gossip_publication(publication)
-
-
         return publication
 
-    # Gets queued publications and clear them after retrieval
+    def record_local(self, request):
+        publication = Publication(
+            **request.model_dump(),
+            message_id=str(uuid.uuid4()),
+            lamport_timestamp=self.increment_clock(),
+            origin_broker=self.broker_id,
+            origin_sequence=self.storage.next_sequence(self.broker_id),
+        )
+        if request.message.event_type == "jam_invite":
+            self.storage.subscribe(f"jam_session/{request.message.jam_id}", request.message.host)
+        self.storage.accept(publication)
+        self.process_application_event(publication)
+        self.deliver_local(publication)
+        return publication
+
+    def accept_remote(self, publication, timestamp):
+        with self.publication_transaction():
+            if not self.storage.accept(publication):
+                return None
+            receive_timestamp = self.update_clock(max(timestamp, publication.lamport_timestamp))
+            self.process_application_event(publication)
+            self.deliver_local(publication)
+            return receive_timestamp
+
     def get_messages(self, subscriber_id: str):
-        if subscriber_id not in self.message_queues:
-            return []
-
-        messages = self.message_queues[subscriber_id]
-
-        # Clear subscriber's queued publications after retrieving them
-        self.message_queues[subscriber_id] = []
-
-        return messages
+        with self.storage.transaction():
+            return self.storage.drain(subscriber_id)
 
     def get_subscriptions(self):
-        subscription_list = []
-
-        for topic, subscribers in self.subscriptions.items():
-            subscription_list.append({
-                "topic": topic,
-                "subscribers": sorted(list(subscribers)),
-                "subscriber_count": len(subscribers)
-            })
-
+        with self.storage.lock:
+            topics = self.storage.subscriptions()
         return {
             "broker": self.broker_id,
-            "topic_count": len(self.subscriptions),
-            "subscriptions": subscription_list
+            "topic_count": len(topics),
+            "subscriptions": [
+                {"topic": topic, "subscribers": subscribers, "subscriber_count": len(subscribers)}
+                for topic, subscribers in topics.items()
+            ],
         }
 
     # Retruns the latest known listening activity for each user
@@ -257,17 +199,7 @@ class Broker:
     # Delivers a publication to subscribers stored on the local broker
     def deliver_local(self, publication: Publication):
 
-        subscribers = self.subscriptions.get(
-            publication.topic,
-            set()
-        )
-
-        for subscriber_id in subscribers:
-
-            if subscriber_id not in self.message_queues:
-                self.message_queues[subscriber_id] = []
-
-            self.message_queues[subscriber_id].append(publication)
+        self.storage.enqueue(publication)
 
     # Updates the user's retained listening activity
     def update_current_activity(
@@ -290,7 +222,8 @@ class Broker:
         self,
         user_id,
         track,
-        lamport_timestamp
+        lamport_timestamp,
+        restoring=False,
     ):
         self.update_current_activity(
             user_id,
@@ -299,6 +232,9 @@ class Broker:
             track.get("album"),
             track.get("jam_id")
         )
+
+        if restoring:
+            return
 
         activity = TrackStartedEvent(
             event_type = "track_started",
@@ -326,7 +262,7 @@ class Broker:
             activity["jam_id"] = None
 
     # Applies Spotify-like activity and Jam events to the broker's replicated application state
-    def process_application_event(self, publication):
+    def process_application_event(self, publication, restoring=False):
         event = publication.message
 
         if event.event_type == "track_started":
@@ -381,7 +317,8 @@ class Broker:
                 self.deliver_jam_activity(
                     event.member,
                     track,
-                    publication.lamport_timestamp
+                    publication.lamport_timestamp,
+                    restoring=restoring,
                 )
 
         elif event.event_type == "jam_member_left":
@@ -424,8 +361,8 @@ class Broker:
 
                 session_topic = f"jam_session/{event.jam_id}"
 
-                if session_topic in self.subscriptions:
-                    self.subscriptions[session_topic].discard(host)
+                if not restoring:
+                    self.storage.unsubscribe(session_topic, host)
         
         elif event.event_type == "jam_track_added":
             track = {
@@ -446,7 +383,8 @@ class Broker:
                 self.deliver_jam_activity(
                     member,
                     track,
-                    publication.lamport_timestamp
+                    publication.lamport_timestamp,
+                    restoring=restoring,
                 )
 
     # Gossip forwards a publication to one reachable peer while avoiding the immediate sender
@@ -526,7 +464,9 @@ class Broker:
                 payload = data.encode()
                 sock.sendall(payload)
 
-            category = "publication" if message["type"] == "PUBLICATION" else "control"
+            category = (
+                "publication" if message["type"] in {"PUBLICATION", "SYNC_PUBLICATIONS"} else "control"
+            )
             with self.peer_metrics_lock:
                 self.peer_metrics[f"{category}_messages"] += 1
                 self.peer_metrics[f"{category}_bytes"] += len(payload)
@@ -595,7 +535,7 @@ class Broker:
 
         try:
 
-            buffer = ""
+            buffer = b""
 
             while True:
 
@@ -604,11 +544,11 @@ class Broker:
                 if not data:
                     break
 
-                buffer += data.decode()
+                buffer += data
 
-                while "\n" in buffer:
+                while b"\n" in buffer:
 
-                    line, buffer = buffer.split("\n", 1)
+                    line, buffer = buffer.split(b"\n", 1)
 
                     if not line:
                         continue
@@ -639,7 +579,11 @@ class Broker:
                 **message["data"]
             )
 
-            if publication.message_id in self.seen_messages:
+            if not self.valid_origin(publication):
+                return
+
+            receive_timestamp = self.accept_remote(publication, message["lamport_timestamp"])
+            if receive_timestamp is None:
 
                 self.pretty_log(
                     "DUPLICATE IGNORED",
@@ -651,9 +595,6 @@ class Broker:
 
                 return
 
-            self.seen_messages.add(publication.message_id)
-
-            receive_timestamp = self.update_clock(message["lamport_timestamp"])
 
             event = publication.message
 
@@ -697,14 +638,16 @@ class Broker:
                 details
             )
 
-            self.process_application_event(publication)
-
-            self.deliver_local(publication)
-
             self.gossip_publication(
                 publication, 
                 exclude_peer = message["sender"]
             )
+
+        elif message_type == "SYNC_REQUEST":
+            self.reply_to_sync(message)
+
+        elif message_type == "SYNC_PUBLICATIONS":
+            self.receive_sync(message)
 
         elif message_type == "HEARTBEAT":
 
@@ -837,6 +780,61 @@ class Broker:
         with self.clock_lock:
             self.logical_clock = max(self.logical_clock, received_timestamp) + 1
             return self.logical_clock
+
+    def valid_origin(self, publication):
+        return (
+            publication.origin_broker in self.config
+            and publication.origin_sequence is not None
+            and 0 < publication.origin_sequence <= 2**63 - 1
+        )
+
+    def start_publication_sync(self):
+        threading.Thread(target=self.sync_publications, daemon=True).start()
+
+    def sync_publications(self):
+        while True:
+            with self.storage.lock:
+                watermarks = self.storage.watermarks()
+            for peer_id in self.peer_status:
+                self.send_peer_message(peer_id, {
+                    "type": "SYNC_REQUEST",
+                    "sender": self.broker_id,
+                    "watermarks": watermarks,
+                })
+            time.sleep(2)
+
+    def reply_to_sync(self, message):
+        sender = message.get("sender")
+        if sender not in self.peer_status:
+            return
+        remote = message.get("watermarks", {})
+        if not isinstance(remote, dict) or any(
+            type(sequence) is not int or not 0 <= sequence <= 2**63 - 1
+            for sequence in remote.values()
+        ):
+            return
+        with self.storage.lock:
+            publications = [json.loads(payload) for (payload,) in self.storage.missing_for(remote, limit=64)]
+        if publications:
+            self.send_peer_message(sender, {
+                "type": "SYNC_PUBLICATIONS",
+                "sender": self.broker_id,
+                "lamport_timestamp": self.increment_clock(),
+                "publications": publications,
+            })
+
+    def receive_sync(self, message):
+        sender = message.get("sender")
+        if sender not in self.peer_status:
+            return
+        count = 0
+        for data in message["publications"]:
+            publication = Publication.model_validate(data)
+            if self.valid_origin(publication):
+                if self.accept_remote(publication, message["lamport_timestamp"]) is not None:
+                    count += 1
+        if count:
+            self.pretty_log("PUBLICATIONS RECOVERED", {"From": sender, "Count": count})
 
     # Starts heartbeat transmission and peer failure monitoring in separate threads
     def start_heartbeat_monitoring(self):

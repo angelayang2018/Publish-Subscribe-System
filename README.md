@@ -77,8 +77,8 @@ Run `--recovery` on a dedicated test cluster. It stops broker C, waits for A and
 to agree on B as leader, and verifies a fresh publication reaches B. It then
 starts C, waits for all brokers to agree on C as leader, and verifies fresh
 delivery to C. Both elapsed times include the corresponding Compose command.
-Stopping C discards its in-memory state, including subscriptions and queued
-messages. The probe measures when new messages can be delivered again.
+The probe measures when new messages can be delivered again. See
+[Durable Broker Recovery](#durable-broker-recovery) for the missed-message test.
 
 Stop the cluster with `docker compose down`.
 
@@ -125,10 +125,9 @@ docker compose up -d
 docker compose logs -f broker-a broker-b broker-c
 ```
 
-Applying an environment change recreates the containers and clears their
-in-memory subscriptions and queued messages. Press Ctrl+C in the log terminal
-to exit the log viewer. For local Python brokers, read the logs in their
-startup terminals.
+Applying an environment change recreates the containers. The named volumes keep
+subscriptions and unread messages. Press Ctrl+C in the log terminal to exit the
+log viewer. For local Python brokers, read the logs in their startup terminals.
 
 Run Steps 1 through 9 in order when demonstrating the full application because
 later Jam tests use activity created in earlier steps.
@@ -551,8 +550,39 @@ BROKER RECOVERED
 NEW LEADER
 ```
 
-Application state is stored in memory, so restarting Broker C does not restore its
-previous local subscriptions or queued messages.
+### Durable Broker Recovery
+
+Each broker stores its subscriptions, publication log, and unread deliveries in
+SQLite. Compose gives each broker a separate named volume at `/var/lib/pubsub`.
+`docker compose down` preserves these volumes. `docker compose down -v` deletes
+them. Local Python brokers use `~/.pubsub` by default. Set `BROKER_DATA_DIR` to
+use a different directory.
+
+Gossip forwards new publications immediately. In parallel, brokers periodically
+ask every configured peer for missing publications. Each request advertises the
+highest consecutive sequence stored for each origin broker. Peers send up to
+64 publications per origin per response, and subsequent rounds catch up the
+rest. The original message ID prevents a replay from creating another inbox
+entry. Each broker assigns sequence numbers using its own SQLite log.
+
+To verify recovery, subscribe a test subscriber to a topic on C. Stop C with
+`docker compose stop broker-c`, publish to that topic on A, then bring C back
+with `docker compose start broker-c`. Poll that subscriber's inbox on C without
+resubscribing. Compare the returned message ID with A's publish response. Repeat
+the inbox read after another sync round to check that the publication was queued
+once. The same test can be run with a temporary Compose network disconnect
+while C stays running.
+
+Subscriptions are matched when a broker first processes a publication, including
+during catch-up. The inbox API still clears messages when read. A successful
+publish commits one local copy before gossip, so recovery depends on a broker
+retaining the publication. The log currently has no automatic retention limit.
+
+Run the recovery regression tests from the repository root:
+
+```bash
+PYTHONPATH=app python3 -m unittest discover -s tests
+```
 
 ## Performance Benchmark
 

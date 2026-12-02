@@ -60,6 +60,8 @@ class Publication(BaseModel):
     message: SpotifyEvent
     origin: str
     lamport_timestamp: int
+    origin_broker: str | None = None
+    origin_sequence: int | None = None
     
 class BrokerInfo(BaseModel):
     broker_id: str

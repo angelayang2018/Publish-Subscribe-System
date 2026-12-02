@@ -37,6 +37,7 @@ def startup_event():
 
     broker.start_peer_server()
     broker.start_heartbeat_monitoring()
+    broker.start_publication_sync()
     broker.start_election_system()
 
 #  Reports broker, leader, Lamport clock, and peer availability state

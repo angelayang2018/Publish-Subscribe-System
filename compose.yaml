@@ -2,6 +2,7 @@ x-broker: &broker
   build: .
 
 x-broker-env: &broker-env
+  BROKER_DATA_DIR: /var/lib/pubsub
   PEER_BIND_HOST: 0.0.0.0
   PEER_HOST_A: broker-a
   PEER_HOST_B: broker-b
@@ -16,6 +17,8 @@ services:
       BROKER_ID: A
     ports:
       - "127.0.0.1:8101:8000"
+    volumes:
+      - broker-a-data:/var/lib/pubsub
 
   broker-b:
     <<: *broker
@@ -24,6 +27,8 @@ services:
       BROKER_ID: B
     ports:
       - "127.0.0.1:8102:8000"
+    volumes:
+      - broker-b-data:/var/lib/pubsub
 
   broker-c:
     <<: *broker
@@ -32,3 +37,10 @@ services:
       BROKER_ID: C
     ports:
       - "127.0.0.1:8103:8000"
+    volumes:
+      - broker-c-data:/var/lib/pubsub
+
+volumes:
+  broker-a-data:
+  broker-b-data:
+  broker-c-data:
