@@ -62,44 +62,6 @@ and use the same value in the client or benchmark shell.
 Use `--project` for a named Compose project. `docker compose down` preserves
 the broker volumes.
 
-### Publication Recovery
-
-Brokers commit publications and matching pending deliveries in the same SQLite
-transaction. Each publication has a broker of origin and a per-origin sequence
-number. Gossip and direct topic routing carry live updates. Brokers ask reachable
-peers for batches beyond their last contiguous sequence for each origin every
-two seconds by default (`PUBSUB_REPLAY_INTERVAL`). A missing earlier entry prevents the cursor from
-skipping the gap. SQLite rejects duplicate journal entries, including after
-restart. Replay can recover a publication after its live forwarding deadline.
-
-Peers synchronize the full journal, including releases that were routed only to
-interested brokers during live delivery. Replay checks current local subscriptions.
-The journal has no automatic retention policy, so provision disk space for its
-growth. The existing polling API removes pending messages when read, and the
-configured queue cap still drops the oldest pending message on overflow.
-Lost volumes and exactly-once client delivery are outside this recovery model.
-
-### Routing and Broker Settings
-
-The implementation also supports configurable Gossip fanout, heartbeat timing,
-bounded subscriber queues, peer-send retries, and periodic publication replay.
-The default Gossip fanout is 1 and the default maximum subscriber queue size is
-1000 messages.
-
-In the configured full mesh, new-release publications go directly to brokers
-with subscribers for the topic. Brokers advertise the first local subscription and
-the last removal, then refresh their topic lists in heartbeats. A reachable peer
-with unknown or stale interests also receives the publication. Track activity and
-Jam events continue to use gossip because every broker maintains that application
-state, including brokers without local subscribers.
-
-`PUBLICATION_TTL` sets the forwarding lifetime in seconds (default 60).
-`MAX_SEEN_MESSAGES` limits the per-broker duplicate cache (default 50,000).
-The deadline travels with the publication and does not expire messages already
-in subscriber queues. Use synchronized broker clocks and upgrade all brokers
-together for the current publication and replay protocol. Once the cache fills,
-the oldest entry is evicted. SQLite still rejects duplicate journal entries.
-Check `seen_cache_size` and `seen_cache_evictions` in `/metrics`.
 
 ### Testing Instructions
 
