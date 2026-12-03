@@ -30,11 +30,6 @@ Publish-Subscribe-System/
         compose_benchmark.py
 ```
 
-With native Python startup, `data/accounts.db` holds application data and
-`state/broker_<ID>.sqlite3` holds each broker's subscriptions, publication journal,
-and pending deliveries. The broker imports subscriptions and pending messages
-from a legacy JSON snapshot once when it initializes an empty SQLite database.
-
 ## Docker Compose
 
 From the project root, generate development certificates with OpenSSL on the
@@ -58,8 +53,8 @@ HTTPS using the configured CA. The CLI can run from the project root with
 `python3 app/client.py`.
 
 `servers.json` contains both address profiles. The Docker image selects
-`compose` via `PUBSUB_NETWORK`. Native brokers, the host CLI, and the benchmarks
-use the `native` address settings. To override a published host port, set
+`compose` via `PUBSUB_NETWORK`. The CLI and benchmarks use the host-facing
+address settings. To override a published host port, set
 `PUBSUB_A_PORT`, `PUBSUB_B_PORT`, or `PUBSUB_C_PORT` before launching Compose
 and use the same value in the client or benchmark shell.
 
@@ -78,7 +73,6 @@ Each broker has a named volume mounted at `/var/lib/pubsub`
 and writes its own `broker_<ID>.sqlite3` there. Each container also has its
 own `accounts.db`. Accounts and playlists are local to the container's volume, so
 application login and playlist state do not follow a client to another broker.
-The optional native Python startup below uses plaintext on loopback for development.
 TLS covers connections in transit, while the SQLite volumes use ordinary
 filesystem storage.
 
@@ -93,7 +87,7 @@ restarts C, and times receipt of the missed publication. Run it on a test cluste
 Use `--project` for a named Compose project. `docker compose down` preserves
 the broker volumes.
 
-## Publication recovery
+### Publication Recovery
 
 Brokers commit publications and matching pending deliveries in the same SQLite
 transaction. Each publication has a broker of origin and a per-origin sequence
@@ -110,45 +104,7 @@ growth. The existing polling API removes pending messages when read, and the
 configured queue cap still drops the oldest pending message on overflow.
 Lost volumes and exactly-once client delivery are outside this recovery model.
 
-## Optional Native Python Setup
-
-The project requires Python 3, curl for manual testing, and the FastAPI, Uvicorn,
-and Pydantic Python packages. Linux or WSL can be used. SQLite is provided through
-Python's standard library and does not require a separate installation.
-
-No separate compilation step is required because the project runs directly with
-Python 3.
-
-Install the required Python packages using:
-
-```bash
-python3 -m pip install -r requirements.txt
-```
-
-Make sure `servers.json` is in the project root and the Python source files are
-inside the `app` directory.
-
-For the native loopback examples, set these development credentials:
-
-```bash
-export PUBSUB_API_KEY=test-key
-export PUBSUB_PEER_SECRET=test-secret
-```
-
-`PUBSUB_API_KEY` protects client-facing application endpoints. The command-line
-client reads this value when it starts.
-
-`PUBSUB_PEER_SECRET` is shared by the brokers and provides message authentication
-and integrity with HMAC-SHA256. The Compose deployment additionally encrypts peer
-traffic with mutual TLS.
-
-The brokers use the following settings from `servers.json`:
-
-| Broker | Address | HTTP Port | Peer TCP Port | Priority |
-|---|---|---:|---:|---:|
-| A | 127.0.0.1 | 8101 | 9101 | 1 |
-| B | 127.0.0.1 | 8102 | 9102 | 2 |
-| C | 127.0.0.1 | 8103 | 9103 | 3 |
+### Routing and Broker Settings
 
 The implementation also supports configurable Gossip fanout, heartbeat timing,
 bounded subscriber queues, peer-send retries, and periodic publication replay.
@@ -170,61 +126,18 @@ together for the current publication and replay protocol. Once the cache fills,
 the oldest entry is evicted. SQLite still rejects duplicate journal entries.
 Check `seen_cache_size` and `seen_cache_evictions` in `/metrics`.
 
-### Native Broker Startup Commands
-
-Open three terminals in the `app` directory and start the brokers using:
-
-**Broker C**
-
-```bash
-PRETTY_LOGS=1 \
-PUBSUB_API_KEY=test-key \
-PUBSUB_PEER_SECRET=test-secret \
-BROKER_ID=C python3 -m uvicorn main:app \
-  --host 127.0.0.1 --port 8103 --no-access-log
-```
-
-**Broker B**
-
-```bash
-PRETTY_LOGS=1 \
-PUBSUB_API_KEY=test-key \
-PUBSUB_PEER_SECRET=test-secret \
-BROKER_ID=B python3 -m uvicorn main:app \
-  --host 127.0.0.1 --port 8102 --no-access-log
-```
-
-**Broker A**
-
-```bash
-PRETTY_LOGS=1 \
-PUBSUB_API_KEY=test-key \
-PUBSUB_PEER_SECRET=test-secret \
-BROKER_ID=A python3 -m uvicorn main:app \
-  --host 127.0.0.1 --port 8101 --no-access-log
-```
-
-Starting C, B, and A in this order reduces temporary leader changes during startup.
-Each broker starts its HTTP server, peer TCP listener, heartbeat failure detection,
-leader election system, SQLite persistence, and recovery synchronization.
-
-Under normal operation, C should become leader because it has the highest priority.
-
-Use Ctrl+C in each broker terminal to stop the processes.
-
-## User Command Reference
-
-The command-line client supports account, music, playlist, album, social, artist,
-and Jam operations. A complete list of commands with short descriptions is provided
-in `COMMANDS.txt`.
-
-Enter `HELP` in the client to display the commands available during a session.
-
-## Testing Instructions
+### Testing Instructions
 
 Start the TLS-enabled Docker Compose cluster above. Run the commands below from the
 project root with the same `PUBSUB_CA_FILE` and `PUBSUB_API_KEY` values in every
 test terminal. The examples use the default host ports.
+
+If you opened a new terminal and used the default certificate directory, set
+the CA path from the project root:
+
+```bash
+export PUBSUB_CA_FILE="$PWD/certs/ca.crt"
+```
 
 For the log-based steps, keep `PRETTY_LOGS=1` in the Compose environment and
 follow the broker logs in a separate terminal:
@@ -239,7 +152,7 @@ require the configured API key.
 Run Steps 1 through 11 in order when demonstrating the full application because
 later Jam tests use activity created in earlier steps.
 
-### Step 1: Verify Broker Health and Leader
+#### Step 1: Verify Broker Health and Leader
 
 ```bash
 curl --cacert "$PUBSUB_CA_FILE" https://127.0.0.1:8101/health
@@ -250,7 +163,7 @@ curl --cacert "$PUBSUB_CA_FILE" https://127.0.0.1:8103/health
 All three brokers should return status `"ok"`. Under normal operation, C should be
 reported as leader.
 
-### Step 2: Demonstrate User Activity Subscriptions
+#### Step 2: Demonstrate User Activity Subscriptions
 
 Subscribe Will to Angela's activity through Broker C:
 
@@ -289,7 +202,7 @@ curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8103/messages/will \
 Will should receive the activity publication even though the publish request entered
 the system through a different broker.
 
-### Step 3: Demonstrate Gossip and Duplicate Suppression
+#### Step 3: Demonstrate Gossip and Duplicate Suppression
 
 Use the User Activity publication from Step 2 and watch the A, B, and C broker
 terminals.
@@ -312,7 +225,7 @@ DUPLICATE OR INVALID PUBLICATION IGNORED
 
 This demonstrates Gossip propagation and duplicate suppression.
 
-### Step 4: Demonstrate Lamport Logical Timestamps
+#### Step 4: Demonstrate Lamport Logical Timestamps
 
 Use the same distributed publication and compare the Lamport values displayed in
 the broker logs.
@@ -335,7 +248,7 @@ max(local_clock, received_timestamp) + 1
 
 This demonstrates logical ordering across broker processes.
 
-### Step 5: Demonstrate Artist Subscription
+#### Step 5: Demonstrate Artist Subscription
 
 Subscribe Will to an artist topic:
 
@@ -373,7 +286,7 @@ curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8103/messages/will \
 
 Will should receive the `new_release` event through the distributed Pub/Sub system.
 
-### Step 6: Demonstrate Jam Invitation
+#### Step 6: Demonstrate Jam Invitation
 
 Subscribe Will to Jam invitations:
 
@@ -410,7 +323,7 @@ curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8102/messages/will \
 
 Will should receive a `jam_invite` event for `jam_001`.
 
-### Step 7: Demonstrate Jam Member Join
+#### Step 7: Demonstrate Jam Member Join
 
 Will accepts the Jam by subscribing to its session topic:
 
@@ -446,7 +359,7 @@ curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8103/activity \
 Angela and Will should show the same current Jam track and `jam_001` while they are
 active members.
 
-### Step 8: Demonstrate Jam Track Synchronization
+#### Step 8: Demonstrate Jam Track Synchronization
 
 Will adds a track:
 
@@ -477,7 +390,7 @@ curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8103/activity \
 
 All active Jam members should show `Dracula` as their current track.
 
-### Step 9: Demonstrate Jam Member Leave
+#### Step 9: Demonstrate Jam Member Leave
 
 Will leaves the Jam:
 
@@ -511,7 +424,7 @@ curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8103/activity \
 
 Will keeps the last played track but is no longer associated with the Jam.
 
-### Step 10: Demonstrate the Command-Line Application
+#### Step 10: Demonstrate the Command-Line Application
 
 Open an authentication terminal for Will. Use the same broker in both terminals because authentication requests and accounts are broker-local:
 
@@ -556,7 +469,7 @@ The client also supports playlist, album, artist, following, User Activity, and 
 commands. If its current broker becomes unavailable, it automatically attempts
 another configured broker from `servers.json`. In Compose, accounts and sessions remain local to the original broker.
 
-### Step 11: Demonstrate Security, Persistence, and Metrics
+#### Step 11: Demonstrate Security, Persistence, and Metrics
 
 Verify that a protected endpoint rejects a request without the API key:
 
@@ -599,13 +512,13 @@ When `PUBSUB_PEER_SECRET` is enabled, broker TCP messages are authenticated with
 HMAC-SHA256. A message without a valid authentication value is rejected before its
 distributed contents are processed.
 
-## Failure and Recovery Tests
+### Failure and Recovery Tests
 
 The following tests demonstrate fault tolerance, client availability, state
 recovery, and leader election. Wait longer than the heartbeat timeout after stopping
 a broker before checking `/health`.
 
-### Failure Test 1: Non-Leader Broker Failure
+#### Failure Test 1: Non-Leader Broker Failure
 
 Stop Broker B:
 
@@ -658,7 +571,7 @@ curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8103/messages/will \
 
 The remaining brokers should continue to propagate and deliver the publication.
 
-### Failure Test 2: Leader Broker Failure and Bully Election
+#### Failure Test 2: Leader Broker Failure and Bully Election
 
 Start Broker B again, then stop Broker C:
 
@@ -727,7 +640,7 @@ curl --cacert "$PUBSUB_CA_FILE" -s https://127.0.0.1:8102/messages/will \
 
 The remaining brokers should continue accepting publications and subscriptions.
 
-### Failure Test 3: Broker Recovery
+#### Failure Test 3: Broker Recovery
 
 Start Broker C with its existing volume:
 
@@ -763,7 +676,7 @@ To verify replay of an update published while C was down, use the
 `--recovery` run in [Performance Benchmark](#performance-benchmark). Its output
 includes whether the outage publication was delivered and how long replay took.
 
-## Performance Benchmark
+### Performance Benchmark
 
 For the TLS-enabled Compose cluster, turn off verbose broker logs and run the
 benchmark from the project root. Keep the API key, peer secret, and CA settings
@@ -775,8 +688,152 @@ python3 app/compose_benchmark.py --messages 100 --concurrency 10
 python3 app/compose_benchmark.py --messages 500 --concurrency 25 --recovery
 ```
 
-For the optional native loopback deployment, start the native brokers with
-`PRETTY_LOGS=0` and use the legacy benchmark from the project root:
+## User Command Reference
+
+The command-line client supports account, music, playlist, album, social, artist,
+and Jam operations. A complete list of commands with short descriptions is provided
+in `COMMANDS.txt`.
+
+Enter `HELP` in the client to display the commands available during a session.
+
+## Division of Work
+
+### William Wenger
+
+Responsibilities:
+- Scope of Project
+- Report
+
+Implementation:
+TBA
+
+### Angela Yang
+
+Responsibilities:
+- Scope of Project
+- Report
+
+Implementation:
+TBA
+
+## Native Python
+
+Run this setup for local development over plaintext HTTP on loopback.
+
+With native Python startup, `data/accounts.db` holds application data and
+`state/broker_<ID>.sqlite3` holds each broker's subscriptions, publication journal,
+and pending deliveries. The broker imports subscriptions and pending messages
+from a legacy JSON snapshot once when it initializes an empty SQLite database.
+
+### Dependencies
+
+The project requires Python 3, curl for manual testing, and the FastAPI, Uvicorn,
+and Pydantic Python packages. Linux or WSL can be used. SQLite is provided through
+Python's standard library and does not require a separate installation.
+
+No separate compilation step is required because the project runs directly with
+Python 3.
+
+Install the required Python packages using:
+
+```bash
+python3 -m pip install -r requirements.txt
+```
+
+Make sure `servers.json` is in the project root and the Python source files are
+inside the `app` directory.
+
+For the native loopback examples, set these development credentials:
+
+```bash
+export PUBSUB_API_KEY=test-key
+export PUBSUB_PEER_SECRET=test-secret
+```
+
+`PUBSUB_API_KEY` protects client-facing application endpoints. The command-line
+client reads this value when it starts.
+
+`PUBSUB_PEER_SECRET` is shared by the brokers and provides message authentication
+and integrity with HMAC-SHA256.
+
+The brokers use the following settings from `servers.json`:
+
+| Broker | Address | HTTP Port | Peer TCP Port | Priority |
+|---|---|---:|---:|---:|
+| A | 127.0.0.1 | 8101 | 9101 | 1 |
+| B | 127.0.0.1 | 8102 | 9102 | 2 |
+| C | 127.0.0.1 | 8103 | 9103 | 3 |
+
+### Native Broker Startup Commands
+
+Open three terminals in the project root, the directory containing `servers.json`. Use `--app-dir app` to tell Uvicorn where to find `main.py`.
+
+**Broker C**
+
+```bash
+PRETTY_LOGS=1 \
+PUBSUB_API_KEY=test-key \
+PUBSUB_PEER_SECRET=test-secret \
+BROKER_ID=C python3 -m uvicorn --app-dir app main:app \
+  --host 127.0.0.1 --port 8103 --no-access-log
+```
+
+**Broker B**
+
+```bash
+PRETTY_LOGS=1 \
+PUBSUB_API_KEY=test-key \
+PUBSUB_PEER_SECRET=test-secret \
+BROKER_ID=B python3 -m uvicorn --app-dir app main:app \
+  --host 127.0.0.1 --port 8102 --no-access-log
+```
+
+**Broker A**
+
+```bash
+PRETTY_LOGS=1 \
+PUBSUB_API_KEY=test-key \
+PUBSUB_PEER_SECRET=test-secret \
+BROKER_ID=A python3 -m uvicorn --app-dir app main:app \
+  --host 127.0.0.1 --port 8101 --no-access-log
+```
+
+Starting C, B, and A in this order reduces temporary leader changes during startup.
+Each broker starts its HTTP server, peer TCP listener, heartbeat failure detection,
+leader election system, SQLite persistence, and recovery synchronization.
+
+Under normal operation, C should become leader because it has the highest priority.
+
+### Health and Shutdown
+
+Check the native brokers from a separate terminal:
+
+```bash
+curl http://127.0.0.1:8101/health
+curl http://127.0.0.1:8102/health
+curl http://127.0.0.1:8103/health
+```
+
+Use Ctrl+C in a broker's terminal to stop that broker. Re-run its startup command
+to restart it with its existing SQLite database.
+
+### Command-Line Client
+
+From the project root, start the authentication terminal and client in separate
+terminals. Both commands use Broker A initially.
+
+```bash
+CLIENT_BROKER=A PUBSUB_HTTP_SCHEME=http PUBSUB_API_KEY=test-key python3 app/client.py --auth-terminal will@test.local
+```
+
+```bash
+CLIENT_BROKER=A PUBSUB_HTTP_SCHEME=http PUBSUB_API_KEY=test-key python3 app/client.py
+```
+
+### Native Benchmark
+
+Start the native brokers with `PRETTY_LOGS=0` and run the benchmark from the
+project root:
 
 ```bash
 export PUBSUB_API_KEY=test-key
@@ -811,23 +868,3 @@ MESSAGES    CONCURRENCY    DELIVERY RATE    THROUGHPUT       AVERAGE LATENCY
 ```
 
 All 1100 requested publications were delivered with zero benchmark failures.
-
-## Division of Work
-
-### William Wenger
-
-Responsibilities:
-- Scope of Project
-- Report
-
-Implementation:
-TBA
-
-### Angela Yang
-
-Responsibilities:
-- Scope of Project
-- Report
-
-Implementation:
-TBA
