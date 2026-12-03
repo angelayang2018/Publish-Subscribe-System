@@ -58,32 +58,7 @@ address settings. To override a published host port, set
 `PUBSUB_A_PORT`, `PUBSUB_B_PORT`, or `PUBSUB_C_PORT` before launching Compose
 and use the same value in the client or benchmark shell.
 
-Broker traffic uses mutual TLS on the Compose network. The dialing broker verifies
-the destination's DNS identity, and the receiver checks that the sender field
-matches the DNS SAN in the connecting broker's certificate. Each container mounts
-only its own certificate and private key plus the public CA certificate, read-only.
-The generator keeps the CA signing key on the host. For a different certificate
-directory, set `PUBSUB_CERT_DIR` for Compose and point `PUBSUB_CA_FILE` at its CA
-certificate for host clients. Replace the development certificates with certificates
-issued for your deployment. Peer certificates need both server and client
-authentication usage and the DNS identities `broker-a`, `broker-b`, and
-`broker-c`. HTTPS clients must connect to a name or IP covered by the certificate.
 
-Each broker has a named volume mounted at `/var/lib/pubsub`
-and writes its own `broker_<ID>.sqlite3` there. Each container also has its
-own `accounts.db`. Accounts and playlists are local to the container's volume, so
-application login and playlist state do not follow a client to another broker.
-TLS covers connections in transit, while the SQLite volumes use ordinary
-filesystem storage.
-
-See [Performance Benchmark](#performance-benchmark) for the Compose commands.
-
-The load run reports mean and p95 publish-to-poll latency, delivered messages per
-second, delivery rate, and broker-to-broker payload bytes by message type. It
-reports both load-window traffic and cumulative traffic through journal
-convergence. The byte counts include peer control messages and exclude TCP/IP
-headers. The optional recovery run stops C, publishes through A while C is down,
-restarts C, and times receipt of the missed publication. Run it on a test cluster.
 Use `--project` for a named Compose project. `docker compose down` preserves
 the broker volumes.
 
