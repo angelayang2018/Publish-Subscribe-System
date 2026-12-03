@@ -426,34 +426,18 @@ Will keeps the last played track but is no longer associated with the Jam.
 
 #### Step 10: Demonstrate the Command-Line Application
 
-Open an authentication terminal for Will. Use the same broker in both terminals because authentication requests and accounts are broker-local:
+From the project root, set the CA path and API key for the running Compose
+deployment. Replace the example key if you chose your own.
 
 ```bash
-CLIENT_BROKER=A PUBSUB_HTTP_SCHEME=https python3 app/client.py --auth-terminal will@test.local
-```
-
-Open another terminal and start the normal client:
-
-```bash
+export PUBSUB_CA_FILE="$PWD/certs/ca.crt"
+export PUBSUB_API_KEY=replace-with-a-client-key
 CLIENT_BROKER=A PUBSUB_HTTP_SCHEME=https python3 app/client.py
 ```
 
-If the account does not already exist, use:
-
-```text
-SIGN UP
-```
-
-Complete the account prompts and enter `ACCEPT` in the authentication terminal.
-
-Then use:
-
-```text
-LOGIN
-```
-
-Approve the login in the authentication terminal and enter the generated
-six-character 2FA code in the normal client.
+Enter `SIGN UP` to create a user or artist account if needed. Then enter
+`LOGIN` and provide your username and password. Use the same broker where you
+created the account.
 
 After login, the following commands demonstrate persistent social and music data:
 
@@ -819,16 +803,14 @@ to restart it with its existing SQLite database.
 
 ### Command-Line Client
 
-From the project root, start the authentication terminal and client in separate
-terminals. Both commands use Broker A initially.
-
-```bash
-CLIENT_BROKER=A PUBSUB_HTTP_SCHEME=http PUBSUB_API_KEY=test-key python3 app/client.py --auth-terminal will@test.local
-```
+From the project root, start the client:
 
 ```bash
 CLIENT_BROKER=A PUBSUB_HTTP_SCHEME=http PUBSUB_API_KEY=test-key python3 app/client.py
 ```
+
+Enter `SIGN UP` to create an account if needed, then use `LOGIN` with your
+username and password.
 
 ### Native Benchmark
 

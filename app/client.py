@@ -1,13 +1,8 @@
 import getpass
 import json
 import os
-import socket
-import sys
-import time
 import urllib.error
-import urllib.parse
 import urllib.request
-import uuid
 
 from server_config import host_urls
 from tls import http_scheme, https_context
@@ -96,9 +91,9 @@ class BrokerClient:
             "Account type [user/artist] (user): "
         ).strip().lower() or "user"
 
-        response = self.request(
+        self.request(
             "POST",
-            "/account/signup/start",
+            "/account/signup",
             {
                 "contact": contact,
                 "username": username,
@@ -106,99 +101,21 @@ class BrokerClient:
                 "account_type": account_type
             }
         )
-
-        request_id = response["request_id"]
-        print(
-            f"Verification sent to simulated {response['contact_type']} terminal."
-        )
-        print(
-            "Use the auth terminal and enter ACCEPT or DECLINE."
-        )
-
-        deadline = time.time() + response["timeout_seconds"]
-
-        while time.time() < deadline:
-            status = self.request(
-                "GET",
-                f"/account/signup/status/{request_id}"
-            )
-
-            if status["status"] == "accepted":
-                print("Account created.")
-                return
-
-            if status["status"] in (
-                "declined",
-                "expired",
-                "conflict"
-            ):
-                print(f"Signup {status['status']}.")
-                return
-
-            time.sleep(1)
-
-        print("Signup verification timed out.")
+        print("Account created. Use LOGIN to sign in.")
 
     def login(self):
         username = input("Username: ").strip()
         password = getpass.getpass("Password: ")
-        default_location = socket.gethostname()
-        location = input(
-            f"Client location [{default_location}]: "
-        ).strip() or default_location
 
         response = self.request(
             "POST",
-            "/account/login/start",
-            {
-                "username": username,
-                "password": password,
-                "location": location
-            }
+            "/account/login",
+            {"username": username, "password": password}
         )
-
-        challenge_id = response["challenge_id"]
-        print("Waiting for ACCEPT from the simulated email/phone terminal...")
-
-        deadline = time.time() + response["timeout_seconds"]
-
-        while time.time() < deadline:
-            status = self.request(
-                "GET",
-                f"/account/login/status/{challenge_id}"
-            )
-
-            if status["status"] == "awaiting_code":
-                code = input("Enter 6-character 2FA code: ").strip().upper()
-
-                verified = self.request(
-                    "POST",
-                    "/account/login/verify",
-                    {
-                        "challenge_id": challenge_id,
-                        "code": code
-                    }
-                )
-
-                self.session_token = verified["session_token"]
-                self.username = verified["username"]
-                self.account_type = verified["account_type"]
-
-                print(
-                    f"Logged in as {self.username} through Broker {self.active_broker}."
-                )
-                return
-
-            if status["status"] in (
-                "declined",
-                "expired"
-            ):
-                print(f"Login {status['status']}.")
-                return
-
-            time.sleep(1)
-
-        print("Login approval timed out.")
+        self.session_token = response["session_token"]
+        self.username = response["username"]
+        self.account_type = response["account_type"]
+        print(f"Logged in as {self.username} through Broker {self.active_broker}.")
 
     def logout(self):
         if not self.session_token:
@@ -398,84 +315,9 @@ Use quotes around names containing spaces, for example:
 
 
 # Simulates the user's email or phone number as a separate long-running terminal
-class AuthTerminal:
-    def __init__(self, client, contact):
-        self.client = client
-        self.contact = contact
-
-    def run(self):
-        print(
-            f"Simulated authentication terminal for {self.contact}"
-        )
-        print("Press Ctrl+C to close.")
-
-        try:
-            while True:
-                response = self.client.request(
-                    "GET",
-                    "/account/auth-terminal/pending?contact="
-                    + urllib.parse.quote(self.contact)
-                )
-
-                events = response.get("events", [])
-
-                for event in events:
-                    print()
-                    print(event["message"])
-
-                    if event["kind"] == "notification":
-                        self.client.request(
-                            "POST",
-                            "/account/auth-terminal/respond",
-                            {
-                                "kind": "notification",
-                                "request_id": event["request_id"],
-                                "action": "ACK"
-                            }
-                        )
-                        continue
-
-                    action = input("ACCEPT or DECLINE: ").strip().upper()
-
-                    while action not in ("ACCEPT", "DECLINE"):
-                        action = input("ACCEPT or DECLINE: ").strip().upper()
-
-                    result = self.client.request(
-                        "POST",
-                        "/account/auth-terminal/respond",
-                        {
-                            "kind": event["kind"],
-                            "request_id": event["request_id"],
-                            "action": action
-                        }
-                    )
-
-                    if result.get("code"):
-                        print(
-                            f"2FA CODE: {result['code']} "
-                            f"(valid for {result['timeout_seconds']} seconds)"
-                        )
-                    else:
-                        print(f"Result: {result['status']}")
-
-                time.sleep(1)
-
-        except KeyboardInterrupt:
-            print()
-
-
 def main():
     preferred_broker = os.environ.get("CLIENT_BROKER")
-    client = BrokerClient(preferred_broker)
-
-    if len(sys.argv) >= 3 and sys.argv[1] == "--auth-terminal":
-        AuthTerminal(
-            client,
-            sys.argv[2]
-        ).run()
-        return
-
-    client.interactive()
+    BrokerClient(preferred_broker).interactive()
 
 
 if __name__ == "__main__":

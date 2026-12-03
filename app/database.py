@@ -51,48 +51,11 @@ class Database:
                     bio TEXT NOT NULL DEFAULT ''
                 );
 
-                CREATE TABLE IF NOT EXISTS signup_requests (
-                    request_id TEXT PRIMARY KEY,
-                    contact TEXT NOT NULL COLLATE NOCASE,
-                    contact_type TEXT NOT NULL,
-                    username TEXT NOT NULL COLLATE NOCASE,
-                    password_hash TEXT NOT NULL,
-                    password_salt TEXT NOT NULL,
-                    account_type TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    expires_at REAL NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS login_challenges (
-                    challenge_id TEXT PRIMARY KEY,
-                    username TEXT NOT NULL COLLATE NOCASE,
-                    location TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    accept_expires_at REAL NOT NULL,
-                    code_hash TEXT,
-                    code_salt TEXT,
-                    code_expires_at REAL,
-                    FOREIGN KEY(username) REFERENCES accounts(username)
-                );
-
                 CREATE TABLE IF NOT EXISTS sessions (
                     token_hash TEXT PRIMARY KEY,
                     username TEXT NOT NULL COLLATE NOCASE,
                     created_at REAL NOT NULL,
                     expires_at REAL NOT NULL,
-                    FOREIGN KEY(username) REFERENCES accounts(username)
-                );
-
-                CREATE TABLE IF NOT EXISTS notifications (
-                    notification_id TEXT PRIMARY KEY,
-                    username TEXT NOT NULL COLLATE NOCASE,
-                    contact TEXT NOT NULL COLLATE NOCASE,
-                    message TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    delivered INTEGER NOT NULL DEFAULT 0,
-                    wait_for_challenge INTEGER NOT NULL DEFAULT 0,
                     FOREIGN KEY(username) REFERENCES accounts(username)
                 );
 

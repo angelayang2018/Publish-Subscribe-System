@@ -8,7 +8,7 @@ SIGN UP
     Creates a new user or artist account.
 
 LOGIN
-    Logs into an existing account using password and simulated 2FA.
+    Logs into an existing account using a username and password.
 
 LOGOUT
     Logs out of the current account.
@@ -169,15 +169,3 @@ DELETE <album>
 
 Artist accounts can also use the regular music, playlist, social, and Jam
 commands.
-
-
-AUTHENTICATION TERMINAL
---------------------------------------------------
-ACCEPT
-    Approves a pending signup or login request.
-
-DECLINE
-    Rejects a pending signup or login request.
-
-After an accepted login request, the authentication terminal displays a random
-six-character 2FA code. Enter that code in the normal client to finish login.
