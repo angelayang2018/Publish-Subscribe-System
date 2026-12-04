@@ -2,33 +2,7 @@
 
 **William Wenger and Angela Yang**
 
-## Project Files
 
-```text
-Publish-Subscribe-System/
-    README.md
-    Dockerfile
-    compose.yaml
-    requirements.txt
-    scripts/generate_tls.py
-    COMMANDS.txt
-    servers.json
-    .gitignore
-    app/
-        main.py
-        models.py
-        broker.py
-        broker_store.py
-        server_config.py
-        tls.py
-        database.py
-        accounts.py
-        music.py
-        commands.py
-        client.py
-        benchmark.py
-        compose_benchmark.py
-```
 
 ## Docker Compose
 
@@ -52,29 +26,9 @@ are 8101, 8102, and 8103, bound to loopback. The CLI and both benchmarks verify
 HTTPS using the configured CA. The CLI can run from the project root with
 `python3 app/client.py`.
 
-`servers.json` contains both address profiles. The Docker image selects
-`compose` via `PUBSUB_NETWORK`. The CLI and benchmarks use the host-facing
-address settings. To override a published host port, set
-`PUBSUB_A_PORT`, `PUBSUB_B_PORT`, or `PUBSUB_C_PORT` before launching Compose
-and use the same value in the client or benchmark shell.
-
-
-Use `--project` for a named Compose project. `docker compose down` preserves
-the broker volumes.
-
 
 ### Testing Instructions
 
-Start the TLS-enabled Docker Compose cluster above. Run the commands below from the
-project root with the same `PUBSUB_CA_FILE` and `PUBSUB_API_KEY` values in every
-test terminal. The examples use the default host ports.
-
-If you opened a new terminal and used the default certificate directory, set
-the CA path from the project root:
-
-```bash
-export PUBSUB_CA_FILE="$PWD/certs/ca.crt"
-```
 
 For the log-based steps, keep `PRETTY_LOGS=1` in the Compose environment and
 follow the broker logs in a separate terminal:
@@ -625,8 +579,12 @@ Responsibilities:
 - Scope of Project
 - Report
 
-Implementation:
-TBA
+**Implementation**
+
+- Core publish–subscribe operations and topic matching across brokers
+- Gossip forwarding, duplicate suppression, and Lamport timestamps
+- Heartbeat failure detection and Bully leader election
+- Music, social, and Jam commands in the CLI, plus the native performance benchmark
 
 ### Angela Yang
 
@@ -634,8 +592,12 @@ Responsibilities:
 - Scope of Project
 - Report
 
-Implementation:
-TBA
+**Implementation**
+
+- Docker Compose deployment and unified broker configuration
+- Per-broker SQLite persistence and replay of missed publications
+- HTTPS for clients, mutual TLS for peers, and password-based signup and login
+- Compose performance benchmark and automated tests for recovery and TLS
 
 ## Native Python
 
